@@ -1,0 +1,200 @@
+# OUR 系統動態架構、執行流水線與交互時序規範
+
+本文件從**動態維度（進程與執行緒拓撲、單步確定性流水線、核心狀態機與跨組件時序圖）**解構整套系統，與靜態建模文件 [DOMAIN_AND_DATA_MODEL.md](DOMAIN_AND_DATA_MODEL.md) 互為表裡。
+
+---
+
+## 一、進程與併發執行模型（Process & Threading Topology）
+
+無論單機推演還是多人聯網，系統一律維持**雙進程 C/S 解耦拓撲**（單機時由客戶端拉起本地無頭 `our-server` 子進程並經本地迴環 `127.0.0.1` 連入）：
+
+```mermaid
+flowchart TB
+    subgraph Server["our-server 進程 (Rust 無頭權威)"]
+        S_NET["QUIC I/O 任務組 (tokio)"]
+        S_SIM["唯一確定性主循環執行緒 (Single-Writer ECS Tick)"]
+        S_AGENT["異步 Agent / Wasm 調度池"]
+        S_PROJ["投影過濾與快照歸檔工作池 (SyncTier / CoverageMerge / ReplayBuffer)"]
+        S_NET -->|"定序 Command / Input"| S_SIM
+        S_AGENT -->|"帶 tick 標籤的非阻塞決策"| S_SIM
+        S_SIM -->|"不可變 FactEvent + Truth Delta"| S_PROJ
+        S_SIM -->|"本機感知切片"| S_AGENT
+        S_PROJ -->|"按權限/層級裁剪之 StateFrame & EventBatch"| S_NET
+    end
+
+    subgraph Client["viewport 進程 (C++20 純表演表現層)"]
+        C_NET["QUIC 客戶端接收/發送執行緒"]
+        C_ASSET["異步資源工作池 (Cesium Native + M5 HTTP Range + KTX2 解碼)"]
+        C_RENDER["主渲染執行緒 (Google Filament + Floating Origin ENU + Dear ImGui)"]
+        C_NET -->|"ObservedState / FactEvent / ReplayFrame"| C_RENDER
+        C_ASSET -->|"就緒網格 / 貼圖 / 回退 A0-A1 狀態"| C_RENDER
+        C_RENDER -->|"Command / ControlInput"| C_NET
+    end
+
+    S_NET <-->|"proto/ QUIC Stream + Datagram"| C_NET
+```
+
+### 關鍵併發設計鐵律
+1. **模擬內核單寫者無鎖循環（Single-Writer Deterministic Loop）**：`S_SIM` 執行緒獨佔寫入 `hecs::World`，循環內**禁止任何阻塞式網路 I/O、磁碟寫入或外部鎖等待**。
+2. **異步計算與確定性邊界分離**：外部 Python/LLM Agent 思考、重型 `CoverageMergePolicy` 多邊形聯集運算、磁碟 `WorldSnapshot` 壓縮與 `RollingReplayBuffer` 落盤全數移交 `S_AGENT` 與 `S_PROJ` 異步工作池，結果透過有界隊列在下一個 `tick` 邊界有序注入，確保主循環耗時可預測。
+
+---
+
+## 二、權威內核單步確定性流水線（Single-Tick Pipeline）
+
+每推進一個固定邏輯微步長 `Δt_fixed`（如 `50 ms` 或 `100 ms`，嚴禁隨倍速放大），`our-sim-kernel` 嚴格按以下 **8 個階段** 順序執行：
+
+```mermaid
+flowchart TD
+    T0["Stage 0: 時鐘推進與輸入收斂 (按 tick, client_seq, entity_id 嚴格排序)"]
+    T1["Stage 1: 離散指令與導演干預裁決 (生成/編組/ROE/租約變更 -> FactEvent)"]
+    T2["Stage 2: 通信鏈路與 C2 拓撲評估 (計算延遲/干擾 -> 觸發斷鏈自動降級)"]
+    T3["Stage 3: ControlSlot 仲裁與自治步進 (HumanRemote > SimulatedOp > OnboardAI > ScriptedBot)"]
+    T4["Stage 4: 運動學積分、地形約束與彈道推進 (query_env + 重建 3D ECEF 空間索引)"]
+    T5["Stage 5: 感知探測與目標跟蹤更新 (DEM 通視 LOS + 主動輻射暴露 -> TrackTable)"]
+    T6["Stage 6: 多通道作用、AOE 場結算與 Layer 1 規則觸發 (生成 FactEvent 與 IHL 審計)"]
+    T7["Stage 7: 規範化 state_hash 計算、快照歸檔與投影分發"]
+
+    T0 --> T1 --> T2 --> T3 --> T4 --> T5 --> T6 --> T7
+```
+
+- **快進執行循環**：當請求倍速為 `Nx` 且未暫停時，外層步進器在單個現實幀週期內連續呼叫 `tick(Δt_fixed)` `K` 次；若實測 CPU 耗時超過預算上限，`actual_speed` 自動平滑下調但不跳步、不修改 `Δt_fixed`。
+
+---
+
+## 三、核心動態交互與狀態機
+
+### 3.1 `ControlSlot` 四類控制主體切換與斷鏈降級狀態機
+
+```mermaid
+stateDiagram-v2
+    [*] --> ScriptedBot : 實體初始化默認兜底
+    ScriptedBot --> OnboardAI : 啟用機載自主算法
+    OnboardAI --> SimulatedOperatorAI : 遠程席位申請租約且鏈路正常
+    SimulatedOperatorAI --> HumanRemote : 真人點擊接管 ControlSlot (NBA/FIFA 切換)
+    HumanRemote --> SimulatedOperatorAI : 真人釋放控制權交還模擬操作員
+    HumanRemote --> OnboardAI : 主動釋放(無遠程AI) 或 CommsLost / LeaseTimeout
+    SimulatedOperatorAI --> OnboardAI : CommsLost / EM_JAMMING 壓斷鏈路
+    OnboardAI --> ScriptedBot : 機載 AI 異常 / Fuel 耗盡或無配置
+    ScriptedBot --> HumanRemote : 鏈路正常時真人直接接管
+```
+
+- **不變量**：所有狀態轉移僅切換控制輸出源，絕不重置 `EntityId`、位置與速度向量；斷鏈恢復後必須重新申請 `LeaseToken`，不允許歷史斷鏈瞬間積壓的舊遙控包突變覆寫當前狀態。
+
+---
+
+### 3.2 動態接管、斷鏈兜底與異步外部 AI 運行時序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Player as 真人玩家 (Client)
+    participant Net as our-session-net (QUIC)
+    participant Kernel as our-sim-kernel (Tick Loop)
+    participant RemoteAI as 外部 SimulatedOperatorAI
+    participant Onboard as 機載 OnboardAI (Wasm/內置)
+
+    Note over Kernel,RemoteAI: 常態：後方操作員 AI 透過遠程鏈路控制無人機
+    RemoteAI-->>Net: 異步提交 ControlInput(target_tick=T+2)
+    Net->>Kernel: 在 tick T+2 注入控制輸入
+
+    Player->>Net: 請求接管 ControlSlot("main")
+    Net->>Kernel: Command::AcquireLease(EntityId, "main")
+    Kernel-->>Net: FactEvent::ControlChanged(HumanRemote) + LeaseToken
+    Net-->>Player: 授權確認 + 切換外置攝像頭視角
+
+    loop 低倍速實時微操 (1x)
+        Player->>Net: ControlInput(航向/速度意圖)
+        Net->>Kernel: 依包線積分推進權威座標
+    end
+
+    Note over Kernel: 單位飛入山谷盲區 / 遭遇 EM_JAMMING
+    Kernel->>Kernel: Stage 2 判定 CommsNode.link_state = Lost
+    Kernel->>Kernel: 吊銷 HumanRemote LeaseToken -> 切換 OnboardAI
+    Kernel-->>Net: FactEvent::LinkLost + ControlFallback(OnboardAI)
+    Kernel->>Onboard: 由機載 AI 依據本機感知自主執行返航/盤旋條令
+    Net-->>Player: 顯示斷鏈告警與最後已知位置殘影(保留觀察)
+```
+
+---
+
+### 3.3 多層級訂閱切換、範圍合併與 `A0–A5` 惰性流送時序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Viewer as 指揮員 / 觀察者
+    participant Render as Filament 表現層 (Client)
+    participant Asset as M5 資產與 Cesium 流送
+    participant Server as our-server (Proj Worker)
+
+    Viewer->>Render: 從軌道宏觀拉近至戰術編隊 (L_Strategic -> L_Tactical)
+    Render->>Server: SubscriptionUpdate(sync_tier=L_Tactical, focus_bbox, layers)
+    Server->>Server: 依 PermissionMask 過濾 + 計算 CoverageMergePolicy(多邊形聯集)
+    Server-->>Render: ObservedEntity 批量 + MergedCoverage 多邊形 + A0 SymbolSpec
+    Render->>Render: 立即以 A0 動態軍標符號與合併防空/感知範圍渲染(零阻塞)
+
+    Viewer->>Render: 繼續聚焦至某型無人機外置攝像頭視角 (L_Unit)
+    Render->>Server: SubscriptionUpdate(sync_tier=L_Unit, target_entity)
+    Render->>Asset: 檢查本地 LRU 快取並異步拉取 TemplateHash 對應 glTF/KTX2
+    alt 資產拉取成功並解壓就緒
+        Asset-->>Render: 升級掛載 A5 高精模型與外置攝像頭掛點
+    else 網路超時或資產缺失
+        Asset-->>Render: 維持 A1 幾何代理盒 + A0 軍標並觸發 UI 缺失提示
+    end
+```
+
+---
+
+### 3.4 全 Host 實時推進與高層獨立 `ReplayTime / Fork` 滾動回看時序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Host as Host 實時 SimulationTime
+    participant Buffer as RollingReplayBuffer
+    actor Tactical as 前線操作員 (Live 1x)
+    actor Commander as 軍團級指揮員 (ReplayTime)
+
+    par 實時房間因果推進
+        Host->>Tactical: 持續推送當前 tick 態勢與 FactEvent
+        Host->>Buffer: 定期歸檔 WorldSnapshot + 全量 FactEvent 流
+    and 高層指揮員獨立回看多戰場 (完全不影響 Live)
+        Commander->>Buffer: 開啟滾動回看 (ReplaySeek: T-15min, speed=16x)
+        Buffer-->>Commander: 載入最近前置 WorldSnapshot + 重演 FactEvent 流
+        Note over Commander: 指揮員在獨立 ReplayTime 高倍速反復查看多個局部戰場動向
+        opt 需要假設推演 ("如果從 T-10min 改派編隊會怎樣?")
+            Commander->>Buffer: RequestFork(checkpoint_tick = T-10min)
+            Buffer->>Host: 拉起全新隔離的 SessionInstance B (獨立房間與狀態)
+        end
+        Commander->>Host: 點擊 Catch-up 切回實時同步視角
+    end
+```
+
+---
+
+### 3.5 多通道作用、彈道與 AOE 結算動態流程
+
+```mermaid
+flowchart LR
+    A["EffectorSlot 觸發並扣除 ResourcePool"] --> B{"投射幾何類型?"}
+    B -->|"直射/瞬間光束"| C["立即 DEM LOS 與交點判定"]
+    B -->|"抽象彈道 TrajectorySpec"| D["生成飛行實例 -> 每 tick 推進至 eta_tick 落點 ImpactZone"]
+    B -->|"持續場/區域 AOE"| E["生成 ActiveEffectVolume -> 按 pulse_interval_ticks 週期掃描空間索引"]
+    C & D & E --> F["遍歷範圍內目標計算距離衰減 FalloffCurve"]
+    F --> G["ChannelContribution × 目標 ResistanceMapping"]
+    G --> H["按通道分別更新: StructuralIntegrity / SubsystemMask / CommsNode / PropertyBag / ResourcePool"]
+    H --> I["輸出不可變 FactEvent (含 BDA 不確定性投影給觀測者)"]
+```
+
+---
+
+## 四、動態運行時硬性邊界與背壓策略（Backpressure & Fault Isolation）
+
+1. **網路下行擁塞背壓**：
+   - QUIC `Datagram`（高頻 `StateFrame`）只發最新幀快照，隊列滿時**直接丟棄舊運動幀**，嚴禁排隊積壓製造延遲雪崩；
+   - QUIC `Stream`（可靠 `FactEvent` 與控制租約）積壓超過安全水位時，觸發「基準快照重同步（Snapshot Resync）」，一次性重置客戶端狀態後繼續增量流。
+2. **表現層平滑與暫停隔離**：
+   - 當某客戶端本地按下「表現層只讀暫停（凍結畫面仔細標註）」時，`PresentationTime` 停止推進，但背景 `C_NET` 仍正常接收並緩衝最新 `FactEvent` 與狀態；恢復播放時無縫追趕或留存於滾動復盤視角。
+3. **資源取消風暴防護**：
+   - 用戶快速拖拽地球跨洲跳轉時，所有已離開當前視錐與 `SyncTier` 的未完成 HTTP Range 資產請求立即觸發 `AbortToken` 取消，禁止過期資源擠佔頻寬與顯存。
