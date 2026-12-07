@@ -1,0 +1,35 @@
+[package]
+name = "our-session-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "M4: QUIC dual-channel transport, 56B StateFrame & Protobuf wire codecs, room handshake, Fail-Fast server config, and telemetry"
+
+[dependencies]
+bytes.workspace = true
+glam.workspace = true
+libm.workspace = true
+our-schema = { path = "../our-schema" }
+our-sim-kernel = { path = "../our-sim-kernel" }
+our-spatial = { path = "../our-spatial" }
+prost.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

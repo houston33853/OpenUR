@@ -1,124 +1,139 @@
-# OUR 部署、配置、運維與使用規範
+# OUR 部署、配置、運維與命令行使用規範
 
-本文件記錄系統的**運行拓撲、配置文件範本、本地/聯機啟動方式、資源緩存運維與可觀測性設計**，確保開發、測試、部署與社區使用有一致的操作規範。
+本文件記錄系統的**運行拓撲、配置文件範本、CLI 工具鏈使用手冊、雙語包與字型運維、雙軌緩存治理、可觀測性指標以及工程進度交接快照**。
+
+> 關聯規範：[ARCHITECTURE.md](architecture/ARCHITECTURE.md)、[SCENARIO_AND_DIRECTOR_OPS.md](SCENARIO_AND_DIRECTOR_OPS.md)、[TERMINOLOGY_ZH_TW.md](design/TERMINOLOGY_ZH_TW.md)。
 
 ---
 
 ## 一、部署與運行拓撲
 
-系統採用統一 C/S 運行架構，支援三種運行方式（邏輯鏈路完全一致）：
+系統採用統一 C/S 雙進程架構，單機與聯網共用**唯一邏輯鏈路**：
 
-1. **單機推演模式（Embedded Host）**：
-   - 用戶啟動桌面客戶端 `our-viewport`（或開發期 `our-debug-2d`）；
-   - 客戶端自動在本地拉起子進程 `our-server --bind 127.0.0.1:0 --local-mode`（使用臨時自簽名證書指紋綁定，無需手動配置 TLS 證書），並經本地迴環 QUIC 連入。
+1. **單機推演模式（Local Auto-Launch）**：
+   - 用戶啟動桌面客戶端 `our-debug-2d --local-mode --scenario scenarios/joint_sandbox_demo.toml`（或第二期 `our-viewport`）；
+   - 客戶端自動查找同級目錄下的無頭 `our-server` 二進位，拉起子進程 `--local-mode`（綁定隨機迴環端口、生成臨時自簽 TLS 證書並校驗 SHA-256 指紋），經本地 QUIC 雙通道連入。
 2. **局域網 / 專屬伺服器房間模式（Dedicated Room Server）**：
-   - 房主或運維人員獨立運行 `our-server --config server.toml --scenario <scenario_manifest.toml>`；
-   - 支援在單一物理機上啟動多個隔離的會話實例（`Session Instance`），共享唯讀資產緩存目錄。
+   - 運維或導調人員獨立運行 `our-server --config config/server.example.toml --scenario scenarios/joint_sandbox_demo.toml`；
+   - 各席位客戶端憑分配的 `auth_token` 與證書指紋（`--cert-sha256`）或 CA 根證書（`--ca-pem`）連入同一房間。
 3. **外部 AI 策略接入拓撲**：
-   - 外部策略進程（Python / Rust / C++）透過 gRPC / 本地 IPC / QUIC 連入 `our-server`，以 `OnboardAI` 或 `SimulatedOperatorAI` 身份綁定授權單位的 `ControlSlot`；
-   - 或以獨立 `.wasm` 模塊掛載至 `our-server` 進程內的 `wasmtime` 沙箱執行。
+   - 外部策略進程（Python / Rust）透過 QUIC 連入 `our-server`，以 `OnboardAI` 或 `SimulatedOperatorAI` 身份綁定授權單位的 `ControlSlot`（物理隔離，嚴禁接入任何 MAVLink 硬體協議）。
 
 ---
 
-## 二、配置文件規範與範本
+## 二、命令行工具鏈完整使用手冊（CLI Reference）
 
-### 2.1 服務端配置範本（`config/server.example.toml`）
+### 2.1 開放目錄與想定靜態校驗器 `our-schema-check`
+```bash
+# 校驗單個或多個目錄/想定文件，並打印所有模板與目錄的規範化 SHA-256 指紋
+cargo run -p our-schema --bin our-schema-check -- --print-hashes \
+  crates/our-schema/examples/starter_catalog.toml \
+  scenarios/joint_sandbox_demo.toml
+```
+- 遇到缺欄位、未知鍵（`deny_unknown_fields`）、非法組件組合、組織環路、懸空模板引用或 SHA-256 不符，立即打印精確錯誤並以非 `0` 狀態碼退出（Fail-Fast）。
+
+### 2.2 權威無頭房間服務端 `our-server`
+```bash
+# 1. 本地單機自動拉起模式（stdout 首行立即輸出 ServerReadyInfo JSON）
+cargo run -p our-session-net --bin our-server -- \
+  --local-mode \
+  --scenario scenarios/joint_sandbox_demo.toml
+
+# 2. 專屬伺服器配置模式（支持覆蓋綁定地址與監控地址）
+cargo run -p our-session-net --bin our-server -- \
+  --config config/server.example.toml \
+  --scenario scenarios/joint_sandbox_demo.toml \
+  --bind 0.0.0.0:7443 \
+  --metrics-bind 127.0.0.1:9100
+```
+
+### 2.3 純 Rust 2D 戰場態勢沙盤客戶端 `our-debug-2d`
+```bash
+# 先確保同 profile 下已構建同級目錄的 our-server 二進位，再啟動開箱演示想定（默認繁中介面）
+cargo build -p our-session-net --bin our-server && \
+cargo run -p our-debug-2d -- \
+  --local-mode \
+  --scenario scenarios/joint_sandbox_demo.toml \
+  --lang zh-TW
+
+# 連入遠端專屬房間（憑證書 SHA-256 指紋與席位 Token）
+cargo run -p our-debug-2d -- \
+  --connect 192.168.1.10:7443 \
+  --token replace-me-blue-commander \
+  --cert-sha256 <64位十六進制證書指紋> \
+  --scenario scenarios/joint_sandbox_demo.toml \
+  --lang en-US
+```
+- **可選參數**：
+  - `--lang <zh-TW|en-US>`：啟動介面語言（運行期亦可在頂部欄一鍵點擊 `繁中 | EN` 即時熱切換）；
+  - `--font <path.ttf/.ttc>`：顯式指定自定義中文字型路徑（未指定時自動探測 macOS / Linux / Windows 系統原生漢字字型）；
+  - `--lat <deg> --lon <deg> [--extent-km <km>]`：覆蓋想定預設初始鏡頭錨點與視界半徑。
+
+---
+
+## 三、服務端配置文件規範（[config/server.example.toml](../config/server.example.toml)）
 
 ```toml
 [network]
 bind_addr = "0.0.0.0:7443"
 max_clients = 64
-# 公網部署須指定有效證書；local/LAN 測試可用 ephemeral_self_signed = true
 ephemeral_self_signed = true
 # tls_cert_path = "/etc/our/cert.pem"
 # tls_key_path = "/etc/our/key.pem"
+stream_outbox_capacity = 256
 
 [simulation]
-# 固定邏輯微步長（毫秒），運行期不可更改，保障 1x 與 Nx 快進結果 100% 一致
 fixed_dt_ms = 50
 max_requested_speed = 60.0
-# 當單步計算超時觸及 CPU 天花板時自動降速但絕不丟步
 adaptive_speed_throttle = true
 default_pause_on_start = false
+lease_timeout_ticks = 40               # 40 ticks * 50ms = 2.0s 控制租約心跳超時窗口
 
 [terrain_and_assets]
-# 權威輕量 DEM 瓦片源（支援本地目錄或遠程 HTTP Range 倉庫）
 dem_cache_dir = "~/.cache/our/dem"
 dem_cache_quota_mb = 4096
-# 遠程內容包與資產鏡像源（缺失時自動降級 A0/A1 並報警）
 asset_registry_urls = ["https://assets.ourmetas.org/v1"]
 
 [replay]
 enable_rolling_buffer = true
 rolling_window_minutes = 60
-snapshot_interval_ticks = 200          # 每 10 秒（50ms * 200）生成一次檢查點快照
+snapshot_interval_ticks = 200
 replay_output_dir = "./replays"
 
 [observability]
-log_level = "info"                     # trace | debug | info | warn | error
-metrics_listen_addr = "127.0.0.1:9100" # 暴露 Prometheus / JSON 健康指標
-audit_director_events = true           # 強制獨立審計日誌記錄所有導演干預與 IHL 事件
-```
+log_level = "info"
+metrics_listen_addr = "127.0.0.1:9100" # 提供 HTTP GET /health 與 /metrics
+audit_director_events = true
 
-### 2.2 客戶端視口配置範本（`config/client.example.toml`）
+[auth]
+local_open_host = false                # 專屬房設為 false 並啟用下方 tokens 映射
+allow_anonymous_observer = true        # 是否允許空 token 僅以只讀觀察權限連入
 
-```toml
-[connection]
-# "local" 表示自動拉起本地無頭 our-server；"remote" 連入指定位址
-mode = "local"
-remote_addr = "127.0.0.1:7443"
+[auth.tokens.replace-me-blue-commander]
+faction_id = 1
+permissions = ["observation", "interaction", "control", "analysis"]
 
-[rendering]
-backend = "auto"                       # macOS -> metal; Linux/Win -> vulkan (Google Filament)
-quality_preset = "high"                # low | medium | high | ultra
-max_fps = 120
-enable_csm_shadows = true
-default_display_mode = "hybrid"        # realistic | miniature | symbolic | hybrid | abstract
-
-[symbology]
-default_pack = "builtin://mil-std-2525-neutral"
-merge_overlapping_coverage = true      # 啟用火力/感知/干擾範圍合併
-
-[asset_cache]
-cache_dir = "~/.cache/our/assets"
-tile_cache_sqlite = "~/.cache/our/cesium_tiles.sqlite"
-max_disk_quota_mb = 16384
-max_concurrent_downloads = 8
+[auth.tokens.replace-me-excon-director]
+faction_id = 1
+permissions = ["observation", "interaction", "control", "directing", "analysis", "administration"]
 ```
 
 ---
 
-## 三、資產、地形與緩存運維準則
+## 四、緩存治理、本地化與可觀測性準則
 
-1. **雙軌緩存隔離**：
-   - 服務端 `dem_cache_dir` 僅存放權威高程/海深/地物柵格數據，供 `query_env` 與 LOS 使用；
-   - 客戶端 `asset_cache` 存放單體 `glTF 2.0 + KTX2` 模型、`SymbologyPack` 及 Cesium `3D Tiles` SQLite 緩存，嚴禁與服務端混合寫入同一緩存庫。
-2. **內容尋址完整性校驗**：
-   - 任何遠程拉取或手動放入本地目錄的模板包與 3D 資產，加載前必須經過 SHA-256 校驗；校驗不通過一律 **Fail-Fast 拒絕載入並向上層發送資產異常提示（`AC-030`）**，自動回退至 `A0（軍標符號）/ A1（代理幾何盒）`，禁止靜默使用損壞文件。
-3. **無靜默降級配置檢查**：
-   - 啟動時若 `server.toml` 存在非法參數（如 `fixed_dt_ms <= 0` 或不存在的證書路徑），進程必須立即打印精確錯誤並以非零退出碼退出（Fail-Fast），禁止靜默回退為隱藏默認值掩蓋運維故障。
-
----
-
-## 四、可觀測性與關鍵運行指標（Observability）
-
-系統運行期間必須實時輸出並可採集以下關鍵遙測指標：
-
-| 指標類別 | 關鍵指標名稱 | 運維告警意義 |
-|---|---|---|
-| **內核算力與時鐘** | `sim_tick_duration_p99_ms`、`actual_speed / requested_speed` | 評估單步是否觸及 CPU 天花板、高倍速是否發生自適應降速。 |
-| **網路與背壓** | `quic_rtt_ms`、`datagram_dropped_count`、`stream_resync_count` | 識別客戶端網路擁塞與強制快照重同步頻率。 |
-| **控制與安全** | `active_control_leases`、`comms_link_loss_fallbacks`、`rejected_unauthorized_cmds` | 監控槽位接管衝突、斷鏈自動降級次數與越權請求攔截。 |
-| **資產與流送** | `asset_cache_usage_bytes`、`asset_fallback_a0_a1_count`、`aborted_requests_total` | 監控磁碟配額水位、缺失資產降級數量與跨洲跳轉取消效能。 |
-| **審計追蹤** | `DirectorIntervention` 與 `IHL` 相關 `FactEvent` 獨立日誌流 | 確保演練復盤中所有導演人為干預與合規事件 100% 可追溯。 |
+1. **雙軌緩存隔離與完整性校驗**：服務端 `dem_cache_dir`（`.ourdem` 地形瓦片）與客戶端 `asset_cache` 嚴格物理分離；所有載入文件強制校驗 SHA-256，損壞文件立即 Fail-Fast 拒絕並觸發 `AC-030` 顯式告警。
+2. **雙語包對等校驗**：修改 [locales/zh-TW.toml](../locales/zh-TW.toml) 或 [locales/en-US.toml](../locales/en-US.toml) 時，必須保持兩文件鍵集合與 `{placeholder}` 變數名 100% 一致，否則啟動與 CI 測試將立即報錯攔截。
+3. **實時遙測端點（`metrics_listen_addr`）**：
+   - `GET /health`：返回 JSON 健康狀態與當前 `tick`；
+   - `GET /metrics`：暴露 `current_tick`、`entity_count`、`requested_speed`、`actual_speed`、`sim_tick_duration_p99_ms`、`active_clients`、`active_control_leases`、`datagram_dropped_count`、`stream_resync_count`、`comms_link_loss_fallbacks` 與 `rejected_unauthorized_cmds`。
 
 ---
 
 ## 五、開發環境工具鏈與交接狀態快照（Handoff Snapshot）
 
 1. **主開發機環境實證狀態（macOS `Darwin arm64`）**：
-   - 已就緒：`clang++`、`cmake 4.3.2`、`python3`、`uv`。
-   - **動工前待補裝**：`rustup`（`rustc` / `cargo`）與 `protobuf`（`protoc`）；進入第二期 3D 視口時再按需構建 `Cesium Native` 與 `Google Filament`。
+   - 已就緒並通過全量實測：`rustc 1.100.1`、`cargo 1.100.1`、`protoc`、`clang++`（C++20）、`cmake 4.3.2`、`python3`。
 2. **當前工程進度定位**：
-   - 全系統**需求規格、純策劃腦圖、多戰爭層級 UX、通信與信息戰專題、靜態類圖與數據結構、動態流水線時序、運維配置、跨進程 `proto/` 契約及三期可驗收路線圖**已全部落盤並交叉對齊；
-   - **尚未生成任何 Rust / C++ 源碼**；新會話啟動後，待用戶拍板開工即可直接從 [ROADMAP.md 第一期階段 1.1](ROADMAP.md#階段-11空間數學基元與權威地形通視驗證) 啟動。
+   - **階段 `1.1`（`our-spatial`）**、**階段 `1.2`（`our-schema` + `our-sim-kernel`）** 與 **階段 `1.3`（`1.3a` 跨語言黃金字節與 `our-server`、`1.3b` 8 維權限/`AC-027` 零洩漏/1+16 弱網壓測、`1.3c` `CoverageMerge` 布爾聯集 + `our-debug-2d` 雙語可玩 2D 態勢沙盤 + 零硬編碼想定部署）已全部完成實作並通過 Debug/Release 共 228 項自動化測試（0 失敗、0 警告）**。
+   - **下一步待推進階段**：**第一期 → 階段 `1.4`（`1.4a` `RollingReplayBuffer` 實時滾動回看與時間旅行 `Fork` + 導演干預收斂入 `Stage 1` 輸入隊列；`1.4b` 異步外部策略 Agent SDK）**。

@@ -21,7 +21,7 @@
 
 | 偏移量 (Bytes) | 大小 | 欄位名稱 | 型別 | 說明 |
 |---|---|---|---|---|
-| `0` | 4 | `magic` | `u32` | 固定為 `0x4F555253` (`"OURS"` 小端) |
+| `0` | 4 | `magic` | `u32` | 固定為 ASCII `b"OURS"`（線上字節 `[0x4F, 0x55, 0x52, 0x53]`，對應小端 `u32` 值 `0x5352554F`） |
 | `4` | 2 | `flags` | `u16` | `bit 0`: `0 = UnitRecord, 1 = ClusterRecord`; `bit 1`: `is_replay_frame`; 其餘置 `0` |
 | `6` | 2 | `record_count` | `u16` | 後續記錄條數（上限 `<= 20`，保證 `24 + 20 * 56 = 1144 B < 1200 B`） |
 | `8` | 8 | `tick` | `u64` | 所屬權威邏輯 `SimulationTime` 或 `ReplayTime` tick |

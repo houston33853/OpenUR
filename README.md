@@ -16,20 +16,57 @@ Official Site: [ourmetas.org](https://ourmetas.org)
 
 ---
 
-## 文檔索引（Documentation）
+## 快速開始（Quick Start）
 
-本倉庫工程與設計規格統一維護於 `docs/` 目錄：
-- [專案目標與領域需求規格（REQUIREMENTS）](docs/REQUIREMENTS.md) — 戰爭模擬沙盤核心需求、軍標與覆蓋範圍規範、四類控制主體與槽位接管、分層屬性與行為模型、時間體系及能力分級。
-- [戰爭模擬沙盤策劃方案與需求腦圖（FUNCTIONAL_MINDMAP）](docs/FUNCTIONAL_MINDMAP.md) — 站在軍事專家與策劃視角展開的八大策劃支柱全景腦圖（純業務與體驗設計，剝離底層技術實現）。
-- [多戰爭層級操作與 UX 規範（UX_AND_MULTI_ECHELON_OPS）](docs/UX_AND_MULTI_ECHELON_OPS.md) — 從軌道戰區到單體外置攝像頭的四級互動設計、「警報→下鑽→接管→返回」閉環與凍幀/滾動復盤體驗。
-- [通信承載、數據鏈與信息戰規範（INFO_WAR_AND_COMMS）](docs/INFO_WAR_AND_COMMS.md) — 物理通信承載與 TDL 數據鏈三層模型、EMCON/誘餌/GNSS拒止/C2擾斷與驗證方法。
-- [系統架構與整體技術基線（ARCHITECTURE）](docs/ARCHITECTURE.md) — C/S 雙進程邊界、單向依賴 DAG、分層訂閱同步與技術選型。
-- [靜態領域建模、類圖與數據結構（DOMAIN_AND_DATA_MODEL）](docs/DOMAIN_AND_DATA_MODEL.md) — DDD 限界上下文、三層開放擴展模型、UML 類圖、多通道作用/彈道/AOE/範圍合併及 `ControlSlot`/`SymbolSpec` 靜態結構。
-- [動態架構、執行流水線與交互時序（DYNAMIC_ARCHITECTURE）](docs/DYNAMIC_ARCHITECTURE.md) — 進程執行緒拓撲、單步 8 階段確定性流水線、控制降級狀態機、滾動回看與背壓策略。
-- [部署、配置、運維與使用規範（OPERATIONS_AND_CONFIG）](docs/OPERATIONS_AND_CONFIG.md) — 單機/聯機拓撲、`server.toml` / `client.toml` 配置範本、雙軌緩存治理與遙測指標。
-- [多期演進路線與驗收標準（ROADMAP）](docs/ROADMAP.md) — 一期/二期/三期多層階段目標與明確可檢驗驗收標準（Exit Criteria）。
-- [設計考量、名詞對照與驗證基準（DESIGN_RATIONALE_AND_VERIFICATION）](docs/DESIGN_RATIONALE_AND_VERIFICATION.md) — 中英文術語對照、線協議與 3D 渲染路線權衡（含與世界模型之異同）、批判性經驗教訓及自動化測試驗證方法。
-- [跨進程線協議契約（proto/README）](proto/README.md) — `our_protocol.proto` 控制/事件契約與 QUIC `Datagram` 56 字節定長運動幀二進位佈局。
+```bash
+# 1. 靜態校驗開放裝備目錄與作戰想定（Fail-Fast 檢查與 SHA-256 指紋輸出）
+cargo run -p our-schema --bin our-schema-check -- --print-hashes \
+  crates/our-schema/examples/starter_catalog.toml \
+  scenarios/joint_sandbox_demo.toml
+
+# 2. 構建無頭權威服務端並啟動 2D 雙語戰場態勢沙盤（自動拉起本地 QUIC 房間，默認繁中介面）
+cargo build -p our-session-net --bin our-server && \
+cargo run -p our-debug-2d -- --local-mode --scenario scenarios/joint_sandbox_demo.toml
+
+# 3. 執行全工作區靜態檢查與自動化驗收測試套件
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+---
+
+## 文檔與模組索引（Documentation & Module Index）
+
+本倉庫頂層設計與工程規範按領域職責分門別類維護於 `docs/` 下各子目錄，各獨立代碼/數據模組規範維護於其各自根目錄下的 `README.md`：
+
+### 1. 領域策劃、情報戰與多層級交互（`docs/design/`）
+- [專案目標與領域需求規格（REQUIREMENTS）](docs/design/REQUIREMENTS.md) — 核心領域需求、ROE/WRA 級聯條令、軍標與覆蓋合併、四類控制主體、時間體系與 `AC-001`–`AC-035` 分級。
+- [戰爭模擬沙盤策劃全景腦圖（FUNCTIONAL_MINDMAP）](docs/design/FUNCTIONAL_MINDMAP.md) — 剝離技術實現細節的八大業務策劃支柱腦圖。
+- [通信承載、數據鏈與信息戰規範（INFO_WAR_AND_COMMS）](docs/design/INFO_WAR_AND_COMMS.md) — 物理通信承載與邏輯 TDL 三層分離、EMCON、誘餌、PNT 拒止漂移與驗證基準。
+- [多戰爭層級操作與 UX 規範（UX_AND_MULTI_ECHELON_OPS）](docs/design/UX_AND_MULTI_ECHELON_OPS.md) — 四級戰爭層級 UX 矩陣、「警報→下鑽→接管→返回」書籤閉環、只讀凍幀、實時 LOS 測距與雙語熱切換。
+- [核心專業術語英繁對照字典（TERMINOLOGY_ZH_TW）](docs/design/TERMINOLOGY_ZH_TW.md) — 全系統 60+ 項工程標識、標準繁體中文譯名與物理/架構邊界唯一權威字典。
+
+### 2. 系統架構、領域模型與驗證基準（`docs/architecture/`）
+- [系統架構與整體技術基線（ARCHITECTURE）](docs/architecture/ARCHITECTURE.md) — C/S 雙進程邊界、單向依賴 DAG、分層訂閱同步與技術選型。
+- [靜態領域建模、類圖與數據結構（DOMAIN_AND_DATA_MODEL）](docs/architecture/DOMAIN_AND_DATA_MODEL.md) — 7 大限界上下文、三層開放組件化 ECS 類圖、多通道作用/彈道/AOE/`CoverageMerge` 與想定模型。
+- [動態架構、確定性流水線與狀態機（DYNAMIC_ARCHITECTURE）](docs/architecture/DYNAMIC_ARCHITECTURE.md) — 進程執行緒無鎖拓撲、單步 8 階段流水線、`ControlSlot` 降級狀態機與導演干預收斂規範。
+- [設計權衡、踩坑教訓與驗證基準（DESIGN_RATIONALE_AND_VERIFICATION）](docs/architecture/DESIGN_RATIONALE_AND_VERIFICATION.md) — 協議/渲染/i18n 權衡、20 條實戰經驗與血淚教訓、全模組自動化測試設計矩陣。
+- [多期演進路線與驗收標準（ROADMAP）](docs/architecture/ROADMAP.md) — 一至三期各階段目標與可自動化檢驗的出口標準（Exit Criteria）。
+
+### 3. 專題規範與運維運作（`docs/`）
+- [戰術教學演示、簡報視覺與復盤講評規範（BRIEFING_AND_VISUAL_PEDAGOGY）](docs/BRIEFING_AND_VISUAL_PEDAGOGY.md) — 圖地分離暗色底圖、「軍標↔編制」雙層聯動樹、射界扇形錐、3D 交戰包線球冠（WEZ）、章節書籤與溯源聲明徽標。
+- [作戰想定編排、演練導調與無頭評測規範（SCENARIO_AND_DIRECTOR_OPS）](docs/SCENARIO_AND_DIRECTOR_OPS.md) — `Catalog` vs `Scenario` 零硬編碼分離規範、8 維權限演練席位矩陣、導演干預確定性審計與多維評估卡。
+- [部署、配置、運維與 CLI 使用手冊（OPERATIONS_AND_CONFIG）](docs/OPERATIONS_AND_CONFIG.md) — 單機/專屬房拓撲、`our-schema-check` / `our-server` / `our-debug-2d` 命令手冊、[server.example.toml](config/server.example.toml) 配置、雙軌緩存、遙測端點與交接快照。
+
+### 4. 核心代碼與數據模組（Module Root READMEs）
+- [M1 `our-spatial`](crates/our-spatial/README.md) — 確定性 `f64` ECEF/LLA/ENU 座標基元、10 萬點 3D BVH、二階運動學、`.ourdem` 瓦片、四叉樹 LOS 與 `PolygonBooleanUnion` 範圍合併。
+- [M2 `our-schema`](crates/our-schema/README.md) — 三層組件化開放目錄、SHA-256 內容尋址、無環編制樹、零侵入 `CompiledScenario` 與 `our-schema-check` CLI。
+- [M3 `our-sim-kernel`](crates/our-sim-kernel/README.md) — 單寫者 8 階段確定性內核、多跳中繼、`ControlSlot` 租約降級、PNT 漂移、防洩漏 `TrackTable`、8 通道作用與 `WorldSnapshot`。
+- [M4a `our-session-net`](crates/our-session-net/README.md) — QUIC 雙通道房間網路、56B `StateFrame`、8 維權限 ACL、`AC-027` 防洩漏投影、背壓重同步與無頭 `our-server`。
+- [M4b `our-debug-2d`](crates/our-debug-2d/README.md) — 純 Rust `egui` 雙語 2D 態勢沙盤（組合軍標、`CoverageMerge` 渲染、只讀凍幀、警報下鑽閉環、遙控接管與導演干預）。
+- [跨進程線協議契約（`proto/`）](proto/README.md) — `our_protocol.proto` 與 56B `StateFrame` 跨語言字節佈局規範。
+- [跨語言雙語包（`locales/`）](locales/README.md) — `zh-TW.toml` 與 `en-US.toml` 鍵與佔位符對等契約。
+- [產品化作戰想定庫（`scenarios/`）](scenarios/README.md) — 零硬編碼開局部署與演示想定編寫指南。
 
 ---
 

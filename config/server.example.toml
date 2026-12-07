@@ -1,0 +1,52 @@
+# OUR Authoritative Headless Server Configuration Template (`OPERATIONS_AND_CONFIG.md §2.1`)
+
+[network]
+bind_addr = "0.0.0.0:7443"
+max_clients = 64
+# Public deployments must specify valid TLS certs; local/LAN testing may use ephemeral_self_signed = true
+ephemeral_self_signed = true
+# tls_cert_path = "/etc/our/cert.pem"
+# tls_key_path = "/etc/our/key.pem"
+stream_outbox_capacity = 256
+
+[simulation]
+# Fixed logical micro-step (ms); immutable during a session so 1x and Nx fast-forward stay bit-identical
+fixed_dt_ms = 50
+max_requested_speed = 60.0
+# Smoothly throttle actual speed instead of dropping steps when hitting CPU ceiling
+adaptive_speed_throttle = true
+default_pause_on_start = false
+lease_timeout_ticks = 40
+
+[terrain_and_assets]
+dem_cache_dir = "~/.cache/our/dem"
+dem_cache_quota_mb = 4096
+asset_registry_urls = ["https://assets.ourmetas.org/v1"]
+
+[replay]
+enable_rolling_buffer = true
+rolling_window_minutes = 60
+snapshot_interval_ticks = 200
+replay_output_dir = "./replays"
+
+[observability]
+log_level = "info"
+metrics_listen_addr = "127.0.0.1:9100"
+audit_director_events = true
+
+[auth]
+# Dedicated room authentication policy (`local_open_host = true` is reserved for `--local-mode`)
+local_open_host = false
+allow_anonymous_observer = true
+
+[auth.tokens.replace-me-blue-commander]
+faction_id = 1
+permissions = ["observation", "interaction", "control", "analysis"]
+
+[auth.tokens.replace-me-red-commander]
+faction_id = 2
+permissions = ["observation", "interaction", "control", "analysis"]
+
+[auth.tokens.replace-me-excon-director]
+faction_id = 1
+permissions = ["observation", "interaction", "control", "directing", "analysis", "administration"]

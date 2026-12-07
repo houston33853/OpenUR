@@ -109,6 +109,14 @@ enum TaskVerb {
   TASK_VERB_RETURN_TO_BASE = 9;
 }
 
+enum EmconLevel {
+  EMCON_LEVEL_UNSPECIFIED = 0;
+  EMCON_LEVEL_ALPHA = 1;
+  EMCON_LEVEL_BRAVO = 2;
+  EMCON_LEVEL_CHARLIE = 3;
+  EMCON_LEVEL_DELTA = 4;
+}
+
 // --- 基礎空間與幾何類型 ---
 
 message Vec3F64 {
@@ -133,6 +141,7 @@ message TransformECEF {
 message BoundingSphereECEF {
   Vec3F64 center = 1;
   double radius_m = 2;
+  uint32 space_zone_id = 3; // 0 = 全球開放域（對齊 our_spatial::SpaceZoneId）
 }
 
 message ImpactZone {
@@ -199,6 +208,12 @@ message CommandEnvelope {
     ForkSessionReq fork_session = 17;
     DesignateTargetCmd designate_target = 18;
     EmbarkControlCmd embark_cmd = 19;
+    LeaseHeartbeatReq lease_heartbeat = 20;
+    SetEmconLevelCmd set_emcon = 21;
+    SetLocalControlModeCmd set_local_mode = 22;
+    SetTdlMembershipsCmd set_tdl_memberships = 23;
+    SetPostureCmd set_posture = 24;
+    TriggerEffectorCmd trigger_effector = 25;
   }
 }
 
@@ -249,6 +264,43 @@ message EmbarkControlCmd {
   uint64 carrier_entity_id = 1;
   uint64 child_entity_id = 2;
   bool launch = 3;                    // true=釋放出艙; false=回收歸建
+}
+
+message LeaseHeartbeatReq {
+  uint64 entity_id = 1;
+  string slot_id = 2;
+  uint64 lease_token = 3;
+}
+
+message SetEmconLevelCmd {
+  uint64 entity_id = 1;
+  EmconLevel emcon_level = 2;
+}
+
+message SetLocalControlModeCmd {
+  uint64 entity_id = 1;
+  string slot_id = 2;
+  bool use_onboard_ai = 3;
+}
+
+message SetTdlMembershipsCmd {
+  uint64 entity_id = 1;
+  repeated string tdl_nets = 2;
+}
+
+message SetPostureCmd {
+  uint64 entity_id = 1;
+  PostureState posture = 2;
+}
+
+message TriggerEffectorCmd {
+  uint64 entity_id = 1;
+  string slot_id = 2;
+  oneof aim {
+    Vec3F64 point_ecef = 10;
+    uint64 track_id = 11;
+    uint64 target_entity_id = 12;
+  }
 }
 
 message SetTimeScaleCmd {

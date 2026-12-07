@@ -1,0 +1,272 @@
+# OUR Starter Reference Catalog Manifest (Step 1.2a.4)
+# Demonstrates componentized unit templates (`AC-033` concurrent v1/v2 versions), static sensors,
+# protected civilian infrastructure, and spatial-decoupled organization hierarchy.
+
+schema_version = 1
+
+# ============================================================================
+# 1. Version v1 Recon/Relay UAV (Fictional Sandbox Parameters)
+# ============================================================================
+[[templates]]
+logical_id = "our:air/recon_uav"
+version = 1
+
+[templates.provenance]
+kind = "FictionalParam"
+source_citation = "OUR Reference Starter Catalog v1"
+license_spdx = "GPL-3.0-only"
+
+[templates.components.identity]
+protected_status = "None"
+
+[templates.components.transform]
+default_space_zone = 0
+bounding_radius_m = 4.0
+
+[templates.components.kinematics]
+domain = "Air"
+
+[templates.components.kinematics.envelope]
+min_speed_mps = 20.0
+max_speed_mps = 68.0
+max_accel_mps2 = 6.0
+max_decel_mps2 = 8.0
+max_climb_rate_mps = 10.0
+max_yaw_rate_rps = 0.6
+max_pitch_rate_rps = 0.5
+max_ang_accel_rps2 = 1.4
+
+[templates.components.integrity]
+max_structural_hp = 100.0
+
+[templates.components.integrity.resistance_profile.KINETIC_STRUCTURAL]
+vulnerability_mult = 1.2
+affected_subsystems = 17 # MOBILITY (1) | POWER (16)
+subsystem_impair_threshold = 0.4
+
+[templates.components.posture]
+default_posture = "Combat"
+deploy_transition_ticks = 0
+stealth_signature_mult = 0.4
+stealth_speed_mult = 0.75
+
+[templates.components.signatures]
+radar_cross_section_m2 = 0.22
+electro_optical_ir_sig = 0.45
+acoustic_sig = 0.35
+em_passive_emission = 0.20
+
+[templates.components.comms]
+default_tdl_nets = ["tdl_swarm_mesh"]
+default_emcon = "Delta"
+is_relay_capable = true
+max_relay_hops = 2
+gnss_drift_rate_mps = 0.5
+has_visual_terrain_matching = true
+
+[[templates.components.comms.bearers]]
+bearer_id = "uhf_los"
+kind = "RadioRf"
+max_range_m = 100000.0
+max_bandwidth_bps = 5000000
+requires_los = true
+
+[[templates.components.sensors]]
+slot_id = "eo_gimbal"
+domain = "ElectroOpticalIr"
+max_range_m = 25000.0
+fov_rad = 0.85
+min_detectable_sig = 0.1
+active_emitter = false
+
+[[templates.components.resources]]
+id = "battery_kwh"
+max = 24.0
+initial = 24.0
+regen_per_sec = 0.0
+
+[[templates.components.control_slots]]
+slot_id = "flight_primary"
+fallback_bot_id = "bot_loiter_rtb"
+default_onboard_ai_id = "ai_recon_orbit"
+allow_remote_takeover = true
+
+[templates.behavior_spec]
+default_roe = "WeaponsHold"
+
+[[templates.behavior_spec.rules]]
+rule_id = "low_battery_rtb"
+trigger = { ResourceRatioBelow = { resource_id = "battery_kwh", threshold_ratio = 0.15 } }
+action = "ReturnToBase"
+
+[templates.presentation_spec]
+proxy_box_half_extents_m = [2.4, 3.8, 0.6]
+audio_profile_id = "audio_light_prop_uav"
+
+[templates.presentation_spec.symbol]
+pack_id = "app6_std"
+domain = "Air"
+default_echelon = "Individual"
+function_code = "uav_recon"
+
+[[templates.presentation_spec.camera_mounts]]
+mount_id = "nose_eo"
+offset_body_flu_m = [1.9, 0.0, -0.2]
+default_yaw_pitch_rad = [0.0, -0.15]
+fov_vertical_rad = 0.9
+
+# ============================================================================
+# 2. Version v2 Recon/Relay UAV (AC-033 Concurrent Version Coexistence)
+# ============================================================================
+[[templates]]
+logical_id = "our:air/recon_uav"
+version = 2
+
+[templates.provenance]
+kind = "FictionalParam"
+source_citation = "OUR Reference Starter Catalog v2"
+license_spdx = "GPL-3.0-only"
+
+[templates.components.identity]
+protected_status = "None"
+
+[templates.components.transform]
+default_space_zone = 0
+bounding_radius_m = 4.2
+
+[templates.components.kinematics]
+domain = "Air"
+
+[templates.components.kinematics.envelope]
+min_speed_mps = 20.0
+max_speed_mps = 74.0
+max_accel_mps2 = 6.5
+max_decel_mps2 = 8.0
+max_climb_rate_mps = 12.0
+max_yaw_rate_rps = 0.65
+max_pitch_rate_rps = 0.5
+max_ang_accel_rps2 = 1.5
+
+[templates.components.signatures]
+radar_cross_section_m2 = 0.18
+electro_optical_ir_sig = 0.40
+acoustic_sig = 0.25
+em_passive_emission = 0.15
+
+[templates.components.comms]
+default_tdl_nets = ["tdl_swarm_mesh"]
+default_emcon = "Charlie"
+is_relay_capable = true
+max_relay_hops = 3
+gnss_drift_rate_mps = 0.3
+has_visual_terrain_matching = true
+
+[[templates.components.comms.bearers]]
+bearer_id = "uhf_los"
+kind = "RadioRf"
+max_range_m = 130000.0
+max_bandwidth_bps = 8000000
+requires_los = true
+
+[[templates.components.sensors]]
+slot_id = "eo_gimbal_gen2"
+domain = "ElectroOpticalIr"
+max_range_m = 42000.0
+fov_rad = 0.95
+min_detectable_sig = 0.08
+active_emitter = false
+
+[[templates.components.control_slots]]
+slot_id = "flight_primary"
+fallback_bot_id = "bot_loiter_rtb"
+default_onboard_ai_id = "ai_recon_orbit"
+allow_remote_takeover = true
+
+[templates.presentation_spec]
+proxy_box_half_extents_m = [2.5, 4.0, 0.6]
+
+[templates.presentation_spec.symbol]
+pack_id = "app6_std"
+domain = "Air"
+default_echelon = "Individual"
+function_code = "uav_recon"
+
+# ============================================================================
+# 3. Static Ground EW Radar Site (No KinematicsSpec)
+# ============================================================================
+[[templates]]
+logical_id = "our:ground/static_ew_radar"
+version = 1
+
+[templates.provenance]
+kind = "FictionalParam"
+source_citation = "OUR Reference Starter Catalog v1"
+license_spdx = "GPL-3.0-only"
+
+[templates.components.transform]
+default_space_zone = 0
+bounding_radius_m = 18.0
+
+[[templates.components.sensors]]
+slot_id = "s_band_search"
+domain = "ActiveRadar"
+max_range_m = 240000.0
+fov_rad = 6.2831855
+min_detectable_sig = 0.15
+active_emitter = true
+
+[templates.presentation_spec]
+proxy_box_half_extents_m = [8.0, 8.0, 12.0]
+
+[templates.presentation_spec.symbol]
+pack_id = "app6_std"
+domain = "Ground"
+default_echelon = "Individual"
+function_code = "ground_radar"
+
+# ============================================================================
+# 4. Protected Civilian Medical Facility (Zero Effectors/Kinematics)
+# ============================================================================
+[[templates]]
+logical_id = "our:civilian/district_hospital"
+version = 1
+
+[templates.provenance]
+kind = "RealData"
+source_citation = "Generic Urban Civil Infrastructure Profile"
+license_spdx = "CC-BY-4.0"
+
+[templates.components.identity]
+protected_status = "MedicalUnit"
+
+[templates.components.transform]
+default_space_zone = 0
+bounding_radius_m = 55.0
+
+[templates.presentation_spec]
+proxy_box_half_extents_m = [45.0, 30.0, 16.0]
+
+[templates.presentation_spec.symbol]
+pack_id = "app6_std"
+domain = "Ground"
+default_echelon = "Individual"
+function_code = "civilian_hospital"
+
+# ============================================================================
+# 5. Spatial-Decoupled Organization Hierarchy (Cycle-Free Forest)
+# ============================================================================
+[[org_nodes]]
+org_id = 100
+faction_id = 1
+name = "1st Unmanned Recon Brigade"
+echelon = "Brigade"
+roe = "WeaponsTightAuthorized"
+
+[[org_nodes]]
+org_id = 110
+faction_id = 1
+name = "Forward Drone Squadron"
+echelon = "Battalion"
+parent_org = 100
+direct_members = [1001, 1002, 1003]
+roe = "WeaponsHold"

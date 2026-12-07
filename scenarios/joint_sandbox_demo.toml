@@ -1,0 +1,475 @@
+# OpenUR Product-Grade Playable Joint Sandbox Scenario (`scenarios/joint_sandbox_demo.toml`)
+# Validated by `our-schema-check` and loaded natively by `our-server` / `our-debug-2d`
+# with zero hardcoded test coordinates or template IDs in source code.
+
+schema_version = 1
+
+[initial_camera]
+lat_deg = 24.02
+lon_deg = 121.02
+alt_m = 0.0
+half_extent_m = 45000.0
+
+# ============================================================================
+# 1. Recon / UHF Relay UAV (`our:air/recon_uav@v1`)
+# ============================================================================
+[[templates]]
+logical_id = "our:air/recon_uav"
+version = 1
+
+[templates.provenance]
+kind = "FictionalParam"
+source_citation = "OpenUR Joint Sandbox Reference v1"
+license_spdx = "GPL-3.0-only"
+
+[templates.components.identity]
+protected_status = "None"
+
+[templates.components.transform]
+default_space_zone = 0
+bounding_radius_m = 4.0
+
+[templates.components.kinematics]
+domain = "Air"
+
+[templates.components.kinematics.envelope]
+min_speed_mps = 20.0
+max_speed_mps = 68.0
+max_accel_mps2 = 6.0
+max_decel_mps2 = 8.0
+max_climb_rate_mps = 10.0
+max_yaw_rate_rps = 0.6
+max_pitch_rate_rps = 0.5
+max_ang_accel_rps2 = 1.4
+
+[templates.components.integrity]
+max_structural_hp = 100.0
+
+[templates.components.integrity.resistance_profile.KINETIC_STRUCTURAL]
+vulnerability_mult = 1.2
+affected_subsystems = 17
+subsystem_impair_threshold = 0.4
+
+[templates.components.posture]
+default_posture = "Combat"
+deploy_transition_ticks = 0
+stealth_signature_mult = 0.4
+stealth_speed_mult = 0.75
+
+[templates.components.signatures]
+radar_cross_section_m2 = 0.22
+electro_optical_ir_sig = 0.45
+acoustic_sig = 0.35
+em_passive_emission = 0.20
+
+[templates.components.comms]
+default_tdl_nets = ["tdl_swarm_mesh"]
+default_emcon = "Delta"
+is_relay_capable = true
+max_relay_hops = 2
+gnss_drift_rate_mps = 0.5
+has_visual_terrain_matching = true
+
+[[templates.components.comms.bearers]]
+bearer_id = "uhf_los"
+kind = "RadioRf"
+max_range_m = 85000.0
+max_bandwidth_bps = 5000000
+requires_los = true
+
+[[templates.components.sensors]]
+slot_id = "eo_gimbal"
+domain = "ElectroOpticalIr"
+max_range_m = 32000.0
+fov_rad = 6.2831855
+min_detectable_sig = 0.1
+active_emitter = false
+
+[[templates.components.resources]]
+id = "battery_kwh"
+max = 24.0
+initial = 24.0
+regen_per_sec = 0.0
+
+[[templates.components.control_slots]]
+slot_id = "flight_primary"
+fallback_bot_id = "bot_loiter_rtb"
+default_onboard_ai_id = "ai_recon_orbit"
+allow_remote_takeover = true
+
+[templates.behavior_spec]
+default_roe = "WeaponsHold"
+
+[[templates.behavior_spec.rules]]
+rule_id = "low_battery_rtb"
+trigger = { ResourceRatioBelow = { resource_id = "battery_kwh", threshold_ratio = 0.15 } }
+action = "ReturnToBase"
+
+[templates.presentation_spec]
+proxy_box_half_extents_m = [2.4, 3.8, 0.6]
+audio_profile_id = "audio_light_prop_uav"
+
+[templates.presentation_spec.symbol]
+pack_id = "app6_std"
+domain = "Air"
+default_echelon = "Individual"
+function_code = "uav_recon"
+
+# ============================================================================
+# 2. Multi-Channel Strike & EW UAV (`our:air/strike_ew_uav@v1`)
+# ============================================================================
+[[templates]]
+logical_id = "our:air/strike_ew_uav"
+version = 1
+
+[templates.provenance]
+kind = "FictionalParam"
+source_citation = "OpenUR Joint Sandbox Reference v1"
+license_spdx = "GPL-3.0-only"
+
+[templates.components.identity]
+protected_status = "None"
+
+[templates.components.transform]
+default_space_zone = 0
+bounding_radius_m = 4.5
+
+[templates.components.kinematics]
+domain = "Air"
+
+[templates.components.kinematics.envelope]
+min_speed_mps = 22.0
+max_speed_mps = 75.0
+max_accel_mps2 = 6.5
+max_decel_mps2 = 8.0
+max_climb_rate_mps = 10.0
+max_yaw_rate_rps = 0.65
+max_pitch_rate_rps = 0.5
+max_ang_accel_rps2 = 1.4
+
+[templates.components.integrity]
+max_structural_hp = 120.0
+
+[templates.components.integrity.resistance_profile.KINETIC_STRUCTURAL]
+vulnerability_mult = 1.1
+affected_subsystems = 17
+subsystem_impair_threshold = 0.4
+
+[templates.components.posture]
+default_posture = "Combat"
+deploy_transition_ticks = 0
+stealth_signature_mult = 0.5
+stealth_speed_mult = 0.8
+
+[templates.components.signatures]
+radar_cross_section_m2 = 0.35
+electro_optical_ir_sig = 0.50
+acoustic_sig = 0.35
+em_passive_emission = 0.25
+
+[templates.components.comms]
+default_tdl_nets = ["tdl_swarm_mesh"]
+default_emcon = "Delta"
+is_relay_capable = true
+max_relay_hops = 2
+gnss_drift_rate_mps = 0.4
+has_visual_terrain_matching = true
+
+[[templates.components.comms.bearers]]
+bearer_id = "uhf_los"
+kind = "RadioRf"
+max_range_m = 85000.0
+max_bandwidth_bps = 5000000
+requires_los = true
+
+[[templates.components.sensors]]
+slot_id = "eo_target_pod"
+domain = "ElectroOpticalIr"
+max_range_m = 36000.0
+fov_rad = 6.2831855
+min_detectable_sig = 0.1
+active_emitter = false
+
+[[templates.components.effectors]]
+slot_id = "light_strike"
+delivery = "DirectLine"
+cooldown_ticks = 6
+
+[[templates.components.effectors.channels]]
+channel = "KINETIC_STRUCTURAL"
+base_magnitude = 45.0
+falloff = "Constant"
+
+[templates.components.effectors.coverage]
+min_range_m = 0.0
+max_range_m = 18000.0
+sector_fov_rad = 6.2831855
+
+[[templates.components.effectors]]
+slot_id = "ew_jammer_pod"
+delivery = "DirectLine"
+cooldown_ticks = 4
+
+[[templates.components.effectors.channels]]
+channel = "EM_JAMMING"
+base_magnitude = 1.0
+falloff = "Constant"
+
+[templates.components.effectors.coverage]
+min_range_m = 0.0
+max_range_m = 22000.0
+sector_fov_rad = 6.2831855
+
+[[templates.components.control_slots]]
+slot_id = "flight_primary"
+fallback_bot_id = "bot_loiter_rtb"
+default_onboard_ai_id = "ai_recon_orbit"
+allow_remote_takeover = true
+
+[templates.presentation_spec]
+proxy_box_half_extents_m = [2.6, 4.2, 0.7]
+
+[templates.presentation_spec.symbol]
+pack_id = "app6_std"
+domain = "Air"
+default_echelon = "Individual"
+function_code = "uav_strike"
+
+# ============================================================================
+# 3. Surface Air-Defense Battery (`our:ground/air_defense_sam@v1`)
+# ============================================================================
+[[templates]]
+logical_id = "our:ground/air_defense_sam"
+version = 1
+
+[templates.provenance]
+kind = "FictionalParam"
+source_citation = "OpenUR Joint Sandbox Reference v1"
+license_spdx = "GPL-3.0-only"
+
+[templates.components.identity]
+protected_status = "None"
+
+[templates.components.transform]
+default_space_zone = 0
+bounding_radius_m = 14.0
+
+[templates.components.integrity]
+max_structural_hp = 240.0
+
+[templates.components.integrity.resistance_profile.KINETIC_STRUCTURAL]
+vulnerability_mult = 0.85
+affected_subsystems = 10
+subsystem_impair_threshold = 0.35
+
+[templates.components.posture]
+default_posture = "Combat"
+deploy_transition_ticks = 10
+stealth_signature_mult = 0.6
+stealth_speed_mult = 1.0
+
+[templates.components.comms]
+default_tdl_nets = ["tdl_swarm_mesh"]
+default_emcon = "Delta"
+is_relay_capable = true
+max_relay_hops = 2
+gnss_drift_rate_mps = 0.0
+has_visual_terrain_matching = true
+
+[[templates.components.comms.bearers]]
+bearer_id = "vhf_c2"
+kind = "RadioRf"
+max_range_m = 95000.0
+max_bandwidth_bps = 10000000
+requires_los = true
+
+[[templates.components.sensors]]
+slot_id = "x_band_fcr"
+domain = "ActiveRadar"
+max_range_m = 65000.0
+fov_rad = 6.2831855
+min_detectable_sig = 0.12
+active_emitter = true
+
+[[templates.components.effectors]]
+slot_id = "sam_interceptor"
+delivery = { Trajectory = { profile = "BallisticArc", cruise_speed_mps = 680.0, cep_m = 12.0 } }
+cooldown_ticks = 15
+
+[[templates.components.effectors.channels]]
+channel = "KINETIC_STRUCTURAL"
+base_magnitude = 75.0
+falloff = "Linear"
+
+[[templates.components.effectors.channels]]
+channel = "THERMAL_BLAST"
+base_magnitude = 35.0
+falloff = { InverseSquare = { ref_dist_m = 5000.0 } }
+
+[templates.components.effectors.coverage]
+min_range_m = 1500.0
+max_range_m = 38000.0
+sector_fov_rad = 6.2831855
+
+[templates.presentation_spec]
+proxy_box_half_extents_m = [6.0, 3.2, 4.0]
+
+[templates.presentation_spec.symbol]
+pack_id = "app6_std"
+domain = "Ground"
+default_echelon = "Company"
+function_code = "sam_battery"
+
+# ============================================================================
+# 4. Static Early-Warning Radar (`our:ground/static_ew_radar@v1`)
+# ============================================================================
+[[templates]]
+logical_id = "our:ground/static_ew_radar"
+version = 1
+
+[templates.provenance]
+kind = "FictionalParam"
+source_citation = "OpenUR Joint Sandbox Reference v1"
+license_spdx = "GPL-3.0-only"
+
+[templates.components.transform]
+default_space_zone = 0
+bounding_radius_m = 18.0
+
+[[templates.components.sensors]]
+slot_id = "s_band_search"
+domain = "ActiveRadar"
+max_range_m = 90000.0
+fov_rad = 6.2831855
+min_detectable_sig = 0.15
+active_emitter = true
+
+[templates.presentation_spec]
+proxy_box_half_extents_m = [8.0, 8.0, 12.0]
+
+[templates.presentation_spec.symbol]
+pack_id = "app6_std"
+domain = "Ground"
+default_echelon = "Individual"
+function_code = "ground_radar"
+
+# ============================================================================
+# 5. Protected Civilian Medical Facility (`our:civilian/district_hospital@v1`)
+# ============================================================================
+[[templates]]
+logical_id = "our:civilian/district_hospital"
+version = 1
+
+[templates.provenance]
+kind = "RealData"
+source_citation = "Generic Urban Civil Infrastructure Profile"
+license_spdx = "CC-BY-4.0"
+
+[templates.components.identity]
+protected_status = "MedicalUnit"
+
+[templates.components.transform]
+default_space_zone = 0
+bounding_radius_m = 55.0
+
+[templates.presentation_spec]
+proxy_box_half_extents_m = [45.0, 30.0, 16.0]
+
+[templates.presentation_spec.symbol]
+pack_id = "app6_std"
+domain = "Ground"
+default_echelon = "Individual"
+function_code = "civilian_hospital"
+
+# ============================================================================
+# 6. Organization Hierarchy (Faction 1 Joint Task Group)
+# ============================================================================
+[[org_nodes]]
+org_id = 100
+faction_id = 1
+name = "Coastal Joint Task Group"
+echelon = "Brigade"
+direct_members = [3, 4]
+roe = "WeaponsTightAuthorized"
+
+[[org_nodes]]
+org_id = 110
+faction_id = 1
+name = "1st Unmanned ISR-Strike Squadron"
+echelon = "Company"
+parent_org = 100
+direct_members = [1, 2]
+roe = "WeaponsTightAuthorized"
+
+# ============================================================================
+# 7. Tick-0 Initial Scenario Force Deployment (`[[initial_entities]]`)
+# ============================================================================
+# Entity #1: Faction 1 C2 Anchor Recon UAV
+[[initial_entities]]
+logical_id = "our:air/recon_uav"
+version = 1
+faction_id = 1
+lat_deg = 24.00
+lon_deg = 121.00
+alt_m = 1600.0
+is_c2_anchor = true
+
+# Entity #2: Faction 1 Multi-Channel Strike/EW UAV (relayed via #1 / #3)
+[[initial_entities]]
+logical_id = "our:air/strike_ew_uav"
+version = 1
+faction_id = 1
+lat_deg = 24.04
+lon_deg = 121.04
+alt_m = 1600.0
+is_c2_anchor = false
+
+# Entity #3: Faction 1 Surface Air-Defense SAM Battery (annular 1.5km..38km donut!)
+[[initial_entities]]
+logical_id = "our:ground/air_defense_sam"
+version = 1
+faction_id = 1
+lat_deg = 23.97
+lon_deg = 120.98
+alt_m = 25.0
+is_c2_anchor = true
+
+# Entity #4: Faction 1 Static Early-Warning Radar (overlapping radar coverage)
+[[initial_entities]]
+logical_id = "our:ground/static_ew_radar"
+version = 1
+faction_id = 1
+lat_deg = 24.08
+lon_deg = 120.96
+alt_m = 45.0
+is_c2_anchor = false
+
+# Entity #5: Protected Civilian District Hospital (IHL audit guard)
+[[initial_entities]]
+logical_id = "our:civilian/district_hospital"
+version = 1
+faction_id = 3
+lat_deg = 23.99
+lon_deg = 121.01
+alt_m = 15.0
+is_c2_anchor = false
+
+# Entity #6: Faction 2 Hostile Recon C2 Lead
+[[initial_entities]]
+logical_id = "our:air/recon_uav"
+version = 1
+faction_id = 2
+lat_deg = 24.11
+lon_deg = 121.12
+alt_m = 1700.0
+is_c2_anchor = true
+
+# Entity #7: Faction 2 Hostile Strike/EW Wingman (within sensor & SAM range)
+[[initial_entities]]
+logical_id = "our:air/strike_ew_uav"
+version = 1
+faction_id = 2
+lat_deg = 24.09
+lon_deg = 121.09
+alt_m = 1700.0
+is_c2_anchor = false

@@ -1,0 +1,30 @@
+[package]
+name = "our-spatial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "M1: Deterministic planetary spatial math (LLA/ECEF/LocalENU), SpaceZoneId, 3D spatial index, and kinematic envelope integration"
+
+[dependencies]
+glam.workspace = true
+i_overlay.workspace = true
+libm.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "spatial_100k"
+harness = false
+
+[[bench]]
+name = "dem_los_30m"
+harness = false
+
+[lints]
+workspace = true

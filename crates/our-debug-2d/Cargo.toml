@@ -1,0 +1,24 @@
+[package]
+name = "our-debug-2d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust egui 2D situational debugging client for OpenUR (ROADMAP.md §1.3c)"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+glam.workspace = true
+our-schema = { path = "../our-schema" }
+our-session-net = { path = "../our-session-net" }
+our-sim-kernel = { path = "../our-sim-kernel" }
+our-spatial = { path = "../our-spatial" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

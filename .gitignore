@@ -1,2 +1,5 @@
 devlog/
 .DS_Store
+/target/
+**/proptest-regressions/
+/references/

@@ -1,0 +1,27 @@
+[package]
+name = "our-sim-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "M3: Deterministic headless hecs authoritative simulation kernel, fixed-step clock, 8-stage pipeline, snapshots, and state_hash"
+
+[dependencies]
+glam.workspace = true
+hecs.workspace = true
+our-schema = { path = "../our-schema" }
+our-spatial = { path = "../our-spatial" }
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "scale_1_2d"
+harness = false
+
+[lints]
+workspace = true
