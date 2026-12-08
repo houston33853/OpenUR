@@ -50,6 +50,19 @@ OUR 專案的無頭確定性權威模擬內核（僅單向依賴 `M1: our-spatia
    - `tests/exit_criteria_1_2d.rs`：整合驗證 `Stealth / Deploying` 阻塞、母艦釋放回收與 `EntityEmbarked` 吊銷遙控、`TDL` 偵打交接、8 通道 `SubsystemMask` 毀傷、`IhlAuditAlert`、Layer 1a 聲明式規則、`OrgHierarchy` 100% SSOT 對拍，以及跨 `1x / 10x / 60x`、亂序輸入、暫停、`WorldSnapshot` 還原與 `Fork` 隔離的 `proptest`；
    - `benches/scale_1_2d.rs`（`cargo bench --offline -p our-sim-kernel --bench scale_1_2d`）：Criterion 單核 `--release` 實測 `1,000 / 5,000 / 10,000` 活躍實體全 8 階段步進延遲（`4.962 ms -> 88.448 ms -> 347.02 ms/tick`，實證指出固定戰區密度下全頻 `20 Hz` 雙向 LOS 幾何掃描呈 $O(N^2)$ 瓶頸，高密度大軍團倍速上限與分頻優化須依此算術約束）。
 
+## 職責邊界（節點 `1.4a.0`：導演干預 `Stage 1` 確定性收斂與審計底座）
+
+1. **步驟 `1.4a.0`（已落實）：運行期導演指令全量入列、`committed_inputs` 暴露與安全撤除**
+   - 將全部運行期白方干預原語（`DirectorSpawnEntity`、`DirectorDespawnEntity`、`DirectorSetEntityJamming`、`DirectorSetSubsystemDamage`、`SetGnssDenialZone`、`ClearGnssDenialZone`）統一收斂至 `Stage 0 -> Stage 1` 確定性流水線執行，若 `Stage 1` 發生實體增刪則立即同步刷新 `SpatialIndex3d` 供同拍 `Stage 2` 通信中繼評估；
+   - `TickReport.committed_inputs` 原樣記錄當步經 `Stage 0` 定序提交之全量 `KernelInputEnvelope`，並強制產出攜帶白方 `reason` 的 `FactPayload::DirectorAudit`（`EventSourceKind::Director`）與 `EntityDespawned`（同步清理 `CarrierBayComponent`、`fired_behavior_rules` 與各陣營 `TrackTable` 引用，保障任意拍 `WorldSnapshot` 導出還原零懸垂引用）；
+   - `SimWorld::apply_prestart_director_command` 僅限 `current_tick == 0 && is_paused` 開房預部署期複用同一套 Canonical 執行邏輯，一旦 `tick > 0` 或解凍即 Fail-Fast 拒絕（`PrestartSetupForbidden`）。
+2. **步驟 `1.4a.0b`（已落實）：C2 命令下行與態勢反饋上行的物理延遲及斷鏈中斷閉環**
+   - `Stage 2` 擴展單向廣播下行可達性（`downlink_rx_available` / `downlink_one_way_ms`，含強干擾 ARQ 重傳延遲膨脹與 `EMCON_BRAVO` 靜默接聽 / `EMCON_ALPHA` 守聽喚醒矩陣）；
+   - 引入內核在途下行命令佇列 `in_flight_c2_commands`（高延遲衛通/水聲/重干擾鏈路發出 `CommandDispatched`，信號飛行途中若鏈路被切斷則發出 `CommandDeliveryFailed`）以及上行遙測在途佇列 `in_flight_uplink_reports` + 陣營最後已知友軍態勢快照 `last_c2_reports`，全數納入 `compute_state_hash` 與 `WorldSnapshot`。
+3. **步驟 `1.4b.0`（已落實）：外部機載 `OnboardAI` 獨立槽位綁定、看門狗降級與本機感測器查詢**
+   - `ControlSlotRuntime` 新增與遠程 `active_lease` 正交並存的 `onboard_ai_lease`（`SNAPSHOT_FORMAT_VERSION = 3`）：支援 `AcquireOnboardAiLease / ReleaseOnboardAiLease / OnboardAiHeartbeat / OnboardAiSlotInput`，零遠程 C2 鏈路延遲且不受 `LinkState::Lost` / `EMCON_ALPHA` 阻斷，遠程席位持鎖時退居熱備、斷鏈瞬間無縫接管；一旦外部機載進程心跳超時或斷連，立即吊銷令牌並確定性降級 `OnboardAI -> ScriptedBot`；
+   - `SimWorld::project_onboard_sensor_contacts` 複用 `Stage 5` 單感測器物理探測模型（零修改 `TrackTable` 與 `state_hash`），並以 256-bit 房間鹽值雜湊生成穩定不透明 `track_or_entity_id`（`AC-027`）。
+
 ## 驗證方法
 
 ```bash

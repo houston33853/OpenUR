@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use glam::{DVec3, Vec3};
+use serde::{Deserialize, Serialize};
 
 use our_schema::{CatalogRegistry, ContentHash, FactionId, Identifier, PostureState, PropertyBag};
 use our_spatial::{
@@ -22,6 +23,9 @@ use our_spatial::{
     Wgs84FallbackEnv,
 };
 
+use crate::c2_transit::{
+    FriendlyTelemetryReport, InFlightC2Command, InFlightCommandKey, InFlightUplinkKey,
+};
 use crate::clock::SessionClock;
 use crate::components::{
     ActiveControlMode, CarrierBayComponent, CommsRuntimeComponent, ControlSlotRuntime,
@@ -32,7 +36,7 @@ use crate::components::{
 use crate::control::DEFAULT_LEASE_TIMEOUT_TICKS;
 use crate::effects::{ActiveEffectVolume, TrajectoryInstance};
 use crate::events::{EventSourceKind, FactEvent, FactPayload, SyncTier};
-use crate::pipeline::{InputOrderKey, KernelCommand};
+use crate::pipeline::{CommandRejectReason, InputOrderKey, KernelCommand};
 use crate::sensors::TrackTable;
 use crate::snapshot::CanonicalEntityState;
 use crate::KernelError;
@@ -41,7 +45,7 @@ use crate::KernelError;
 const WORLD_STATE_HASH_DOMAIN_TAG: &[u8] = b"OUR_WORLD_STATE_V1\0";
 
 /// Parameters for spawning a new entity instance from an immutable `EntityTemplate` (`REQUIREMENTS.md §4.1`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpawnParams {
     pub template_hash: ContentHash,
     pub faction_id: FactionId,
@@ -63,11 +67,15 @@ pub struct SimWorld {
     pub(crate) next_effect_id: u64,
     pub(crate) next_order_id: u64,
     pub(crate) lease_timeout_ticks: u64,
+    pub(crate) next_c2_delivery_id: u64,
     pub(crate) gnss_denial_zones: BTreeMap<u64, BoundingSphereEcef>,
     pub(crate) track_tables: BTreeMap<FactionId, TrackTable>,
     pub(crate) active_trajectories: BTreeMap<u64, TrajectoryInstance>,
     pub(crate) active_effect_volumes: BTreeMap<u64, ActiveEffectVolume>,
     pub(crate) fired_behavior_rules: BTreeMap<EntityId, BTreeSet<Identifier>>,
+    pub(crate) in_flight_c2_commands: BTreeMap<InFlightCommandKey, InFlightC2Command>,
+    pub(crate) in_flight_uplink_reports: BTreeMap<InFlightUplinkKey, FriendlyTelemetryReport>,
+    pub(crate) last_c2_reports: BTreeMap<EntityId, FriendlyTelemetryReport>,
     pub(crate) spatial_index: SpatialIndex3d,
     /// Pending inputs keyed by `(target_tick, client_seq, source_entity_id)` (`Stage 0`).
     pub(crate) pending_inputs: BTreeMap<InputOrderKey, KernelCommand>,
@@ -103,11 +111,15 @@ impl SimWorld {
             next_effect_id: 1,
             next_order_id: 1,
             lease_timeout_ticks: DEFAULT_LEASE_TIMEOUT_TICKS,
+            next_c2_delivery_id: 1,
             gnss_denial_zones: BTreeMap::new(),
             track_tables: BTreeMap::new(),
             active_trajectories: BTreeMap::new(),
             active_effect_volumes: BTreeMap::new(),
             fired_behavior_rules: BTreeMap::new(),
+            in_flight_c2_commands: BTreeMap::new(),
+            in_flight_uplink_reports: BTreeMap::new(),
+            last_c2_reports: BTreeMap::new(),
             spatial_index: SpatialIndex3d::new(),
             pending_inputs: BTreeMap::new(),
             event_seq_tick: current_tick,
@@ -162,6 +174,11 @@ impl SimWorld {
     }
 
     #[inline]
+    pub const fn env_arc(&self) -> &Arc<dyn EnvProvider> {
+        &self.env
+    }
+
+    #[inline]
     pub fn pending_input_count(&self) -> usize {
         self.pending_inputs.len()
     }
@@ -174,6 +191,41 @@ impl SimWorld {
     #[inline]
     pub const fn gnss_denial_zones(&self) -> &BTreeMap<u64, BoundingSphereEcef> {
         &self.gnss_denial_zones
+    }
+
+    /// Return the `EntityId` currently bound to `session_id` via an `onboard_ai_lease` (`1.4b.0`).
+    pub fn onboard_bound_entity_for_session(&self, session_id: u64) -> Option<EntityId> {
+        for (&entity_id, &handle) in &self.ordered_entities {
+            if let Ok(slots) = self.ecs.get::<&ControlSlotSet>(handle) {
+                if slots.slots.values().any(|s| {
+                    s.onboard_ai_lease
+                        .is_some_and(|l| l.holder_session_id == session_id)
+                }) {
+                    return Some(entity_id);
+                }
+            }
+        }
+        None
+    }
+
+    /// True iff `session_id` holds an active `onboard_ai_lease` on `entity_id` AND that slot is
+    /// currently driving in `ActiveControlMode::OnboardAI` (authorizing zero-C2-delay local
+    /// avionics-bus commands on `entity_id`, `REQUIREMENTS.md §5.1`).
+    pub fn has_active_onboard_ai_session(&self, entity_id: EntityId, session_id: u64) -> bool {
+        let Some(&handle) = self.ordered_entities.get(&entity_id) else {
+            return false;
+        };
+        if self.ecs.get::<&EmbarkedInComponent>(handle).is_ok() {
+            return false;
+        }
+        let Ok(slots) = self.ecs.get::<&ControlSlotSet>(handle) else {
+            return false;
+        };
+        slots.slots.values().any(|s| {
+            s.active_mode == ActiveControlMode::OnboardAI
+                && s.onboard_ai_lease
+                    .is_some_and(|l| l.holder_session_id == session_id)
+        })
     }
 
     /// Return the entity's onboard INS perceived ECEF position (`true_pos_ecef + gnss_drift_offset_ecef`),
@@ -231,6 +283,12 @@ impl SimWorld {
         let next = id.checked_add(1).ok_or(KernelError::OrderIdExhausted)?;
         self.next_order_id = next;
         Ok(id)
+    }
+
+    /// Non-destructively inspect buffered `FactEvent`s emitted outside `step_one_tick()` (e.g. `tick = 0` spawns).
+    #[inline]
+    pub fn buffered_fact_events(&self) -> &[FactEvent] {
+        &self.buffered_events
     }
 
     /// Drain all buffered `FactEvent`s emitted outside `step_one_tick()` (e.g. initial scenario spawns).
@@ -299,6 +357,27 @@ impl SimWorld {
     /// Allocate the next monotonic `EntityId` (`>= 1`) and selectively mount ONLY the Layer 0
     /// components declared in the target `EntityTemplate::ComponentBundle`.
     pub fn spawn_entity(&mut self, params: SpawnParams) -> Result<EntityId, KernelError> {
+        let entity_id = self.spawn_entity_without_event(&params)?;
+        self.rebuild_spatial_index()?;
+        let ev = self.allocate_fact_event(
+            SyncTier::Tactical,
+            EventSourceKind::Director,
+            FactPayload::EntitySpawned {
+                entity_id,
+                template_hash: params.template_hash,
+                faction_id: params.faction_id,
+            },
+        );
+        self.buffered_events.push(ev);
+        Ok(entity_id)
+    }
+
+    /// Canonical internal entity spawner shared by `tick = 0` scenario initialization (`spawn_entity`)
+    /// and runtime `Stage 1` `KernelCommand::DirectorSpawnEntity` (Single Canonical Entry).
+    pub(crate) fn spawn_entity_without_event(
+        &mut self,
+        params: &SpawnParams,
+    ) -> Result<EntityId, KernelError> {
         let entity_id = self.next_entity_id;
         let next_id = entity_id
             .checked_add(1)
@@ -466,6 +545,7 @@ impl SimWorld {
                         active_mode,
                         active_lease: None,
                         standby_operator_session_id: None,
+                        onboard_ai_lease: None,
                     },
                 );
             }
@@ -484,19 +564,89 @@ impl SimWorld {
         let handle = self.ecs.spawn(builder.build());
         self.ordered_entities.insert(entity_id, handle);
         self.next_entity_id = next_id;
-
-        self.rebuild_spatial_index()?;
-        let ev = self.allocate_fact_event(
-            SyncTier::Tactical,
-            EventSourceKind::Director,
-            FactPayload::EntitySpawned {
-                entity_id,
-                template_hash: params.template_hash,
-                faction_id: params.faction_id,
-            },
-        );
-        self.buffered_events.push(ev);
+        // Single Canonical Entry: seed initial deployment C2 baseline report for both tick=0 and runtime DirectorSpawnEntity.
+        let cur_tick = self.clock.current_tick();
+        if let Some(report) = self.build_entity_telemetry_snapshot(entity_id, cur_tick) {
+            self.last_c2_reports.insert(entity_id, report);
+        }
         Ok(entity_id)
+    }
+
+    /// Deterministically remove `target_entity_id` while upholding all `WorldSnapshot` referential
+    /// invariants (`CarrierBayComponent <-> EmbarkedInComponent`, `fired_behavior_rules`, and `TrackTable`).
+    pub(crate) fn despawn_entity_inner(
+        &mut self,
+        target_entity_id: EntityId,
+        pending_events: &mut Vec<(SyncTier, EventSourceKind, FactPayload)>,
+    ) -> Result<FactionId, CommandRejectReason> {
+        let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
+            return Err(CommandRejectReason::EntityNotFound);
+        };
+        let faction_id = self
+            .ecs
+            .get::<&IdentityComponent>(handle)
+            .map(|id| id.faction_id)
+            .map_err(|_| CommandRejectReason::EntityNotFound)?;
+        let parent_opt = self
+            .ecs
+            .get::<&EmbarkedInComponent>(handle)
+            .ok()
+            .map(|emb| emb.parent_entity_id);
+        let carrier_tf = self
+            .ecs
+            .get::<&TransformComponent>(handle)
+            .ok()
+            .map(|tc| tc.transform);
+        let embarked_children: Vec<EntityId> = self
+            .ecs
+            .get::<&CarrierBayComponent>(handle)
+            .ok()
+            .map(|bay| bay.embarked_children.iter().copied().collect())
+            .unwrap_or_default();
+
+        if let Some(parent_id) = parent_opt {
+            if let Some(&parent_h) = self.ordered_entities.get(&parent_id) {
+                if let Ok(mut bay) = self.ecs.get::<&mut CarrierBayComponent>(parent_h) {
+                    bay.embarked_children.remove(&target_entity_id);
+                }
+            }
+        }
+        for child_id in embarked_children {
+            if let Some(&child_h) = self.ordered_entities.get(&child_id) {
+                let _ = self.ecs.remove_one::<EmbarkedInComponent>(child_h);
+                if let Some(tf) = carrier_tf {
+                    if let Ok(mut child_tf) = self.ecs.get::<&mut TransformComponent>(child_h) {
+                        child_tf.transform = tf;
+                    }
+                }
+            }
+        }
+
+        self.ordered_entities.remove(&target_entity_id);
+        let _ = self.ecs.despawn(handle);
+        self.fired_behavior_rules.remove(&target_entity_id);
+        self.last_c2_reports.remove(&target_entity_id);
+        self.in_flight_uplink_reports
+            .retain(|&(_, eid), _| eid != target_entity_id);
+
+        for (&observer_faction, table) in &mut self.track_tables {
+            if let Some(track_id) = table.entity_to_track_id.remove(&target_entity_id) {
+                table.tracks.remove(&track_id);
+                pending_events.push((
+                    SyncTier::Tactical,
+                    EventSourceKind::Director,
+                    FactPayload::TrackDropped {
+                        observer_faction,
+                        track_id,
+                    },
+                ));
+            }
+            for rec in table.tracks.values_mut() {
+                rec.observing_sensors.remove(&target_entity_id);
+            }
+        }
+
+        Ok(faction_id)
     }
 
     /// Borrow all canonical Layer 0 components for one entity in ascending-field schema order
@@ -597,11 +747,17 @@ impl SimWorld {
             self.next_effect_id,
             self.next_order_id,
             self.lease_timeout_ticks,
+            self.next_c2_delivery_id,
             &self.gnss_denial_zones,
             &self.track_tables,
             &self.active_trajectories,
             &self.active_effect_volumes,
             &self.fired_behavior_rules,
+            (
+                &self.in_flight_c2_commands,
+                &self.in_flight_uplink_reports,
+                &self.last_c2_reports,
+            ),
             entities.len() as u64,
         ))
         .map_err(|_| KernelError::CanonicalSerializationFailed {

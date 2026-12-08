@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod c2_transit;
 pub mod carrier;
 pub mod clock;
 pub mod comms;
@@ -19,6 +20,10 @@ pub mod sensors;
 pub mod snapshot;
 pub mod world;
 
+pub use c2_transit::{
+    one_way_delay_ticks, FriendlyTelemetryReport, InFlightC2Command, InFlightCommandKey,
+    InFlightUplinkKey,
+};
 pub use carrier::DEFAULT_EMBARK_RECOVERY_RANGE_M;
 pub use clock::{SessionClock, DEFAULT_FIXED_DT_MS, MAX_FIXED_DT_MS, MIN_FIXED_DT_MS};
 pub use components::{
@@ -41,8 +46,8 @@ pub use pipeline::{
     CommandRejectReason, KernelCommand, KernelInputEnvelope, RejectedCommand, TickReport,
 };
 pub use sensors::{
-    ImpactZone, InfoKind, ProjectedTrackObservation, TrackRecord, TrackTable,
-    TRACK_HISTORICAL_AFTER_TICKS, TRACK_PRUNE_AFTER_TICKS,
+    derive_salted_onboard_track_id, ImpactZone, InfoKind, ProjectedTrackObservation, TrackRecord,
+    TrackTable, TRACK_HISTORICAL_AFTER_TICKS, TRACK_PRUNE_AFTER_TICKS,
 };
 pub use snapshot::{WorldSnapshot, SNAPSHOT_FORMAT_VERSION};
 pub use world::{SimWorld, SpawnParams};
@@ -128,5 +133,11 @@ pub enum KernelError {
     SnapshotStateHashMismatch {
         expected: ContentHash,
         actual: ContentHash,
+    },
+
+    #[error("pre-start lobby director setup is only permitted while paused at tick 0 (current_tick={current_tick}, is_paused={is_paused})")]
+    PrestartSetupForbidden {
+        current_tick: u64,
+        is_paused: bool,
     },
 }

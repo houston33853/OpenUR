@@ -131,6 +131,11 @@ pub struct CommsRuntimeComponent {
     pub active_relay_hops: u8,
     pub rtt_ms: u32,
     pub effective_bandwidth_bps: u64,
+    /// True if physical one-way C2 downlink / guard-channel broadcast reaches this receiver
+    /// (`ALPHA` wake-up or `BRAVO` silent RX), independent of whether uplink (`link_state`) is open.
+    pub downlink_rx_available: bool,
+    /// Physical one-way propagation + jamming ARQ latency (`ms`) on the best C2 downlink path.
+    pub downlink_one_way_ms: u32,
     pub gnss_locked: bool,
     /// Runtime toggle for optical/TERCOM terrain matching (`true` only if `spec.has_visual_terrain_matching()`).
     pub visual_matching_active: bool,
@@ -152,6 +157,7 @@ impl CommsRuntimeComponent {
         } else {
             (LinkState::Connected, raw_bw)
         };
+        let downlink_rx_available = is_c2_anchor || !spec.bearers().is_empty();
         Self {
             spec,
             active_tdl_nets,
@@ -165,6 +171,8 @@ impl CommsRuntimeComponent {
             active_relay_hops: 0,
             rtt_ms: 0,
             effective_bandwidth_bps,
+            downlink_rx_available,
+            downlink_one_way_ms: 0,
             gnss_locked: true,
             visual_matching_active,
             gnss_drift_offset_ecef: [0.0, 0.0, 0.0],
@@ -226,6 +234,11 @@ pub struct ControlSlotRuntime {
     pub active_lease: Option<ControlLease>,
     /// Preempted `SimulatedOperatorAI` session restored when `HumanRemote` voluntarily releases.
     pub standby_operator_session_id: Option<u64>,
+    /// External `OnboardAI` edge-compute session bound directly to this front-line slot (`1.4b.0`).
+    /// Orthogonal to remote `active_lease`: stays in hot-standby while a remote operator holds
+    /// `active_lease`, takes over with zero link delay upon `CommsLost`, and degrades to
+    /// `ScriptedBot` if its own onboard heartbeat times out or disconnects.
+    pub onboard_ai_lease: Option<ControlLease>,
 }
 
 impl ControlSlotRuntime {

@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use our_schema::{CatalogRegistry, ContentHash, FactionId, Identifier, PropertyBag};
 use our_spatial::{BoundingSphereEcef, EntityId, EnvProvider, SpatialIndex3d};
 
+use crate::c2_transit::{
+    validate_restored_c2_transit, FriendlyTelemetryReport, InFlightC2Command, InFlightCommandKey,
+    InFlightUplinkKey,
+};
 use crate::clock::SessionClock;
 use crate::components::{
     ActiveControlMode, CarrierBayComponent, CommsRuntimeComponent, ControlSlotSet, EffectorSlotSet,
@@ -32,7 +36,7 @@ use crate::sensors::{validate_restored_track_table, TrackTable};
 use crate::{KernelError, SimWorld};
 
 /// Current binary schema format version for `WorldSnapshot`.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 3;
 
 /// Framing magic header prefixed to `WorldSnapshot::to_bytes()`.
 const SNAPSHOT_WIRE_MAGIC: &[u8; 8] = b"OURSNAP1";
@@ -120,11 +124,13 @@ pub struct WorldSnapshot {
     pub next_effect_id: u64,
     pub next_order_id: u64,
     pub lease_timeout_ticks: u64,
+    pub next_c2_delivery_id: u64,
     pub state_hash: ContentHash,
     pub scenario_hash: ContentHash,
     pub serialized_denial_zones: Vec<u8>,
     pub serialized_track_tables: Vec<u8>,
     pub serialized_effects_state: Vec<u8>,
+    pub serialized_c2_transit: Vec<u8>,
     pub serialized_ecs: Vec<u8>,
 }
 
@@ -315,6 +321,33 @@ fn validate_restored_entity(
                     }
                 }
             }
+            if let Some(ob_lease) = slot.onboard_ai_lease {
+                if slot.onboard_ai_id.is_none() {
+                    return Err(KernelError::CorruptEntityState {
+                        entity_id: eid,
+                        reason: "onboard_ai_lease requires onboard_ai_id on ControlSlotRuntime",
+                    });
+                }
+                if ob_lease.lease_token == 0
+                    || ob_lease.lease_token >= next_lease_token
+                    || ob_lease.acquired_tick > ob_lease.last_heartbeat_tick
+                    || ob_lease.last_heartbeat_tick > snapshot_tick
+                {
+                    return Err(KernelError::CorruptEntityState {
+                        entity_id: eid,
+                        reason: "onboard_ai_lease token or tick timestamps out of valid bounds",
+                    });
+                }
+                if slot
+                    .active_lease
+                    .is_some_and(|rem| rem.lease_token == ob_lease.lease_token)
+                {
+                    return Err(KernelError::CorruptEntityState {
+                        entity_id: eid,
+                        reason: "active_lease and onboard_ai_lease cannot share the same lease_token",
+                    });
+                }
+            }
         }
     }
     if let Some(order) = &record.task_order {
@@ -376,6 +409,14 @@ impl SimWorld {
         .map_err(|_| KernelError::CanonicalSerializationFailed {
             context: "SimWorld::export_snapshot(effects_state)",
         })?;
+        let serialized_c2_transit = postcard::to_allocvec(&(
+            &self.in_flight_c2_commands,
+            &self.in_flight_uplink_reports,
+            &self.last_c2_reports,
+        ))
+        .map_err(|_| KernelError::CanonicalSerializationFailed {
+            context: "SimWorld::export_snapshot(c2_transit)",
+        })?;
 
         Ok(WorldSnapshot {
             format_version: SNAPSHOT_FORMAT_VERSION,
@@ -386,11 +427,13 @@ impl SimWorld {
             next_effect_id: self.next_effect_id,
             next_order_id: self.next_order_id,
             lease_timeout_ticks: self.lease_timeout_ticks,
+            next_c2_delivery_id: self.next_c2_delivery_id,
             state_hash,
             scenario_hash,
             serialized_denial_zones,
             serialized_track_tables,
             serialized_effects_state,
+            serialized_c2_transit,
             serialized_ecs,
         })
     }
@@ -481,6 +524,25 @@ impl SimWorld {
         if !effects_trailing.is_empty() {
             return Err(KernelError::InvalidSnapshot {
                 reason: "unexpected trailing bytes in serialized_effects_state payload",
+            });
+        }
+
+        type C2TransitTuple = (
+            BTreeMap<InFlightCommandKey, InFlightC2Command>,
+            BTreeMap<InFlightUplinkKey, FriendlyTelemetryReport>,
+            BTreeMap<EntityId, FriendlyTelemetryReport>,
+        );
+        let ((in_flight_c2_commands, in_flight_uplink_reports, last_c2_reports), c2_trailing): (
+            C2TransitTuple,
+            &[u8],
+        ) = postcard::take_from_bytes(&snapshot.serialized_c2_transit).map_err(|_| {
+            KernelError::InvalidSnapshot {
+                reason: "corrupted serialized_c2_transit payload",
+            }
+        })?;
+        if !c2_trailing.is_empty() {
+            return Err(KernelError::InvalidSnapshot {
+                reason: "unexpected trailing bytes in serialized_c2_transit payload",
             });
         }
 
@@ -636,6 +698,14 @@ impl SimWorld {
             snapshot.next_effect_id,
             snapshot.tick,
         )?;
+        validate_restored_c2_transit(
+            &in_flight_c2_commands,
+            &last_c2_reports,
+            &in_flight_uplink_reports,
+            &ordered_entities,
+            snapshot.next_c2_delivery_id,
+            snapshot.tick,
+        )?;
 
         let mut world = Self {
             ecs,
@@ -648,11 +718,15 @@ impl SimWorld {
             next_effect_id: snapshot.next_effect_id,
             next_order_id: snapshot.next_order_id,
             lease_timeout_ticks: snapshot.lease_timeout_ticks,
+            next_c2_delivery_id: snapshot.next_c2_delivery_id,
             gnss_denial_zones,
             track_tables,
             active_trajectories,
             active_effect_volumes,
             fired_behavior_rules,
+            in_flight_c2_commands,
+            in_flight_uplink_reports,
+            last_c2_reports,
             spatial_index: SpatialIndex3d::new(),
             pending_inputs: BTreeMap::new(),
             event_seq_tick: snapshot.tick,

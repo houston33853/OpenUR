@@ -10,6 +10,7 @@ description = "M4: QUIC dual-channel transport, 56B StateFrame & Protobuf wire c
 bytes.workspace = true
 glam.workspace = true
 libm.workspace = true
+our-replay-sdk = { path = "../our-replay-sdk" }
 our-schema = { path = "../our-schema" }
 our-sim-kernel = { path = "../our-sim-kernel" }
 our-spatial = { path = "../our-spatial" }

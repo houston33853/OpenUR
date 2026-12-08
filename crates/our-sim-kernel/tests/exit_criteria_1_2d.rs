@@ -1013,8 +1013,12 @@ fn build_envelopes(ops: &[(u64, Fuzz12dOp)], ids: (EntityId, EntityId, EntityId,
                     zone_id: 1,
                     area: BoundingSphereEcef::try_new(SpaceZoneId::GLOBAL, denial_center, 30_000.0)
                         .unwrap(),
+                    reason: "fuzz12d_denial".to_owned(),
                 },
-                Fuzz12dOp::ClearDenial => KernelCommand::ClearGnssDenialZone { zone_id: 1 },
+                Fuzz12dOp::ClearDenial => KernelCommand::ClearGnssDenialZone {
+                    zone_id: 1,
+                    reason: "fuzz12d_clear".to_owned(),
+                },
                 Fuzz12dOp::AcquireLease => KernelCommand::AcquireControlLease {
                     target_entity_id: recon,
                     slot_id: id("flight"),

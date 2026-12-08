@@ -93,6 +93,19 @@ pub enum FactPayload {
         client_seq: u64,
         reason: CommandRejectReason,
     },
+    CommandDispatched {
+        source_entity_id: EntityId,
+        target_entity_id: EntityId,
+        client_seq: u64,
+        arrival_tick: u64,
+        one_way_latency_ms: u32,
+    },
+    CommandDeliveryFailed {
+        source_entity_id: EntityId,
+        target_entity_id: EntityId,
+        client_seq: u64,
+        reason: CommandRejectReason,
+    },
     CommsLinkChanged {
         entity_id: EntityId,
         previous: LinkState,
@@ -218,6 +231,16 @@ pub enum FactPayload {
         entity_id: EntityId,
         new_posture: PostureState,
     },
+    EntityDespawned {
+        entity_id: EntityId,
+        faction_id: FactionId,
+    },
+    DirectorAudit {
+        intervention_kind: String,
+        target_entity_id: Option<EntityId>,
+        zone_id: Option<u64>,
+        reason: String,
+    },
     MissingDemTile {
         tile: DemTileKey,
     },
@@ -232,6 +255,8 @@ impl FactPayload {
             Self::MotionIntentApplied { .. } => "motion_intent_applied",
             Self::EmconLevelSet { .. } => "emcon_level_set",
             Self::CommandRejected { .. } => "command_rejected",
+            Self::CommandDispatched { .. } => "command_dispatched",
+            Self::CommandDeliveryFailed { .. } => "command_delivery_failed",
             Self::CommsLinkChanged { .. } => "comms_link_changed",
             Self::ControlLeaseAcquired { .. } => "control_lease_acquired",
             Self::ControlLeaseReleased { .. } => "control_lease_released",
@@ -257,6 +282,8 @@ impl FactPayload {
             Self::ChildLaunched { .. } => "child_launched",
             Self::ChildRecovered { .. } => "child_recovered",
             Self::DeployCompleted { .. } => "deploy_completed",
+            Self::EntityDespawned { .. } => "entity_despawned",
+            Self::DirectorAudit { .. } => "director_audit",
             Self::MissingDemTile { .. } => "missing_dem_tile",
         }
     }

@@ -1,0 +1,33 @@
+material {
+    name : our_ui_rmlui,
+    shadingModel : unlit,
+    blending : transparent,
+    depthWrite : false,
+    depthCulling : false,
+    culling : none,
+    parameters : [
+        { type : sampler2d, name : uiTexture },
+        { type : float4,    name : clipRect }
+    ],
+    requires : [
+        uv0,
+        color
+    ]
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 p = getWorldPosition().xy;
+        vec4 clip = materialParams.clipRect;
+        if (p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w) {
+            discard;
+        }
+        // Undo Filament's internal glTF `1.0 - v` UV flip so top-down RmlUi glyph atlases
+        // and generated/loaded UI textures sample exact top-down rows across Vulkan, Metal, and OpenGL.
+        vec2 uv = getUV0();
+        vec4 tex = texture(materialParams_uiTexture, vec2(uv.x, 1.0 - uv.y));
+        // RmlUi vertices and GenerateTexture RGBA8 payloads are already premultiplied by alpha.
+        material.baseColor = getColor() * tex;
+    }
+}

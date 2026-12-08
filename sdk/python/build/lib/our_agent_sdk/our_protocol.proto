@@ -1,0 +1,461 @@
+syntax = "proto3";
+
+package our.wire.v1;
+
+// ============================================================================
+// OUR (Open Unmanned waR) 跨進程唯一線協議契約 (Control & Event Plane)
+//
+// 設計原則：
+// 1. 控制面、事件流與元數據全部走本 Protobuf 契約，保證 Rust / C++20 / Python 三端零錯位。
+// 2. 高頻批量運動幀 (StateFrame) 使用緊湊小端 POD 二進位報文（詳見 proto/README.md），
+//    通過 QUIC Datagram 發送；本檔案內預留 StateFrameEnvelope 作為錄像與可靠回放包裝。
+// 3. 嚴禁包含任何 MAVLink / PX4 / ArduPilot 等現實硬體飛控協議欄位。
+// ============================================================================
+
+// --- 基礎枚舉 ---
+
+enum SyncTier {
+  SYNC_TIER_UNSPECIFIED = 0;
+  SYNC_TIER_STRATEGIC = 1;    // 戰略/軌道層：組織聚合計量與戰區關鍵轉移事件
+  SYNC_TIER_OPERATIONAL = 2;  // 戰役層：編隊簇、C2 拓撲與跨區機動
+  SYNC_TIER_TACTICAL = 3;     // 戰術層：AOI 內個體軌跡、探測與作用事件
+  SYNC_TIER_UNIT = 4;         // 單體現場層：極小半徑高頻姿態與外置攝像頭細節
+}
+
+enum ActiveControlMode {
+  CONTROL_MODE_UNSPECIFIED = 0;
+  CONTROL_MODE_SCRIPTED_BOT = 1;
+  CONTROL_MODE_ONBOARD_AI = 2;
+  CONTROL_MODE_SIMULATED_OPERATOR_AI = 3;
+  CONTROL_MODE_HUMAN_REMOTE = 4;
+}
+
+enum LinkState {
+  LINK_STATE_UNSPECIFIED = 0;
+  LINK_STATE_CONNECTED = 1;
+  LINK_STATE_DEGRADED = 2;
+  LINK_STATE_LOST = 3;
+}
+
+enum InfoKind {
+  INFO_KIND_UNSPECIFIED = 0;
+  INFO_KIND_ACTUAL = 1;
+  INFO_KIND_OBSERVED = 2;
+  INFO_KIND_REPORTED = 3;
+  INFO_KIND_ESTIMATED = 4;
+  INFO_KIND_HISTORICAL = 5;
+  INFO_KIND_ANNOTATION = 6;
+}
+
+enum ProvenanceKind {
+  PROVENANCE_UNSPECIFIED = 0;
+  PROVENANCE_REAL_DATA = 1;
+  PROVENANCE_FICTIONAL_PARAM = 2;
+  PROVENANCE_MODEL_PREDICTED = 3;
+}
+
+enum Affiliation {
+  AFFILIATION_UNSPECIFIED = 0;
+  AFFILIATION_FRIENDLY = 1;
+  AFFILIATION_HOSTILE = 2;
+  AFFILIATION_NEUTRAL = 3;
+  AFFILIATION_UNKNOWN = 4;
+  AFFILIATION_ASSUMED = 5;
+  AFFILIATION_SIMULATED = 6;
+}
+
+enum BattleDimension {
+  DOMAIN_UNSPECIFIED = 0;
+  DOMAIN_AIR = 1;
+  DOMAIN_GROUND = 2;
+  DOMAIN_SURFACE = 3;
+  DOMAIN_SUBSURFACE = 4;
+  DOMAIN_SPACE = 5;
+  DOMAIN_CYBER_INFO = 6;
+}
+
+enum EchelonLevel {
+  ECHELON_UNSPECIFIED = 0;
+  ECHELON_INDIVIDUAL = 1;
+  ECHELON_SQUAD = 2;
+  ECHELON_PLATOON = 3;
+  ECHELON_COMPANY = 4;
+  ECHELON_BATTALION = 5;
+  ECHELON_REGIMENT = 6;
+  ECHELON_BRIGADE = 7;
+  ECHELON_DIVISION = 8;
+  ECHELON_CORPS = 9;
+  ECHELON_THEATER = 10;
+}
+
+enum PostureState {
+  POSTURE_UNSPECIFIED = 0;
+  POSTURE_TRANSIT = 1;      // 行軍機動（高暴露、高航速）
+  POSTURE_COMBAT = 2;       // 戰備待命
+  POSTURE_STEALTH = 3;      // 靜默潛伏（極低電磁/聲學特徵）
+  POSTURE_DEPLOYING = 4;    // 展開/撤收過渡期
+}
+
+enum TaskVerb {
+  TASK_VERB_UNSPECIFIED = 0;
+  TASK_VERB_MOVE_WAYPOINTS = 1;
+  TASK_VERB_PATROL_CAP = 2;
+  TASK_VERB_RECON_ZONE = 3;
+  TASK_VERB_RELAY_ORBIT = 4;
+  TASK_VERB_ENGAGE_STRIKE = 5;
+  TASK_VERB_JAM_SUPPRESS = 6;
+  TASK_VERB_DEFEND_HOLD = 7;
+  TASK_VERB_ESCORT = 8;
+  TASK_VERB_RETURN_TO_BASE = 9;
+}
+
+enum EmconLevel {
+  EMCON_LEVEL_UNSPECIFIED = 0;
+  EMCON_LEVEL_ALPHA = 1;
+  EMCON_LEVEL_BRAVO = 2;
+  EMCON_LEVEL_CHARLIE = 3;
+  EMCON_LEVEL_DELTA = 4;
+}
+
+// --- 基礎空間與幾何類型 ---
+
+message Vec3F64 {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+}
+
+message QuatF32 {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+  float w = 4;
+}
+
+message TransformECEF {
+  uint32 space_zone_id = 1;   // 0 = 全球開放域；預留未來地下/子空間隔離
+  Vec3F64 pos_ecef = 2;
+  QuatF32 ori_quat = 3;
+}
+
+message BoundingSphereECEF {
+  Vec3F64 center = 1;
+  double radius_m = 2;
+  uint32 space_zone_id = 3; // 0 = 全球開放域（對齊 our_spatial::SpaceZoneId）
+}
+
+message ImpactZone {
+  Vec3F64 center_ecef = 1;
+  float semi_major_m = 2;
+  float semi_minor_m = 3;
+  float orientation_rad = 4;
+}
+
+// --- 會話握手、權限與訂閱視圖 ---
+
+message ClientHello {
+  uint32 protocol_version = 1;
+  string client_id = 2;
+  string auth_token = 3;      // 本地單機模式可為空，公網房間用於身份/角色鑑權
+  bool is_agent_client = 4;
+  ActiveControlMode agent_role = 5; // 僅當 is_agent_client=true 時區分 OnboardAI / SimulatedOperatorAI
+}
+
+message ServerWelcome {
+  bool accepted = 1;
+  string reject_reason = 2;
+  uint64 assigned_session_id = 3;
+  uint32 faction_id = 4;
+  uint32 permission_mask = 5; // 8 類正交權限位掩碼
+  bytes scenario_hash = 6;    // SHA-256 (32 bytes)
+  uint64 fixed_dt_ms = 7;
+  uint64 current_tick = 8;
+  float actual_speed = 9;
+  bool is_paused = 10;
+}
+
+message SubscriptionUpdate {
+  SyncTier sync_tier = 1;
+  BoundingSphereECEF focus_region = 2;
+  repeated string visible_layer_ids = 3;
+  bool enable_coverage_merge = 4;
+  uint32 max_bandwidth_kbps = 5;
+}
+
+// 可靠 QUIC Stream 上行統一信封（與下行 ServerEnvelope 對稱）
+message ClientEnvelope {
+  oneof payload {
+    ClientHello hello = 1;
+    SubscriptionUpdate subscription = 2;
+    CommandEnvelope command = 3;
+  }
+}
+
+// --- 上行控制與指令信封 (Client/Agent -> Host Server) ---
+
+message CommandEnvelope {
+  uint64 client_seq = 1;
+  uint64 target_tick = 2;     // 0 表示由服務端排入當前最近有效 tick
+
+  oneof payload {
+    AcquireLeaseReq acquire_lease = 10;
+    ReleaseLeaseReq release_lease = 11;
+    ControlInput control_input = 12;
+    MissionTaskCmd mission_task = 13;
+    SetTimeScaleCmd set_time_scale = 14;
+    DirectorInterventionCmd director_cmd = 15;
+    ReplaySeekReq replay_seek = 16;
+    ForkSessionReq fork_session = 17;
+    DesignateTargetCmd designate_target = 18;
+    EmbarkControlCmd embark_cmd = 19;
+    LeaseHeartbeatReq lease_heartbeat = 20;
+    SetEmconLevelCmd set_emcon = 21;
+    SetLocalControlModeCmd set_local_mode = 22;
+    SetTdlMembershipsCmd set_tdl_memberships = 23;
+    SetPostureCmd set_posture = 24;
+    TriggerEffectorCmd trigger_effector = 25;
+  }
+}
+
+message AcquireLeaseReq {
+  uint64 entity_id = 1;
+  string slot_id = 2;
+}
+
+message ReleaseLeaseReq {
+  uint64 entity_id = 1;
+  string slot_id = 2;
+  uint64 lease_token = 3;
+}
+
+message ControlInput {
+  uint64 entity_id = 1;
+  string slot_id = 2;
+  uint64 lease_token = 3;
+  // 抽象載具運動意圖（領域中立：兼容空中/地面/海面/水下，非硬體飛控 PWM/MAVLink）
+  float desired_throttle = 4;     // -1.0 .. 1.0（後退/制動至全速推進）
+  float desired_yaw_rate = 5;     // rad/s（轉向角速度）
+  float desired_pitch_or_climb = 6; // rad 或 m/s（空中俯仰/水下潛浮，地面載具忽略）
+  float gimbal_yaw = 7;           // 外置感測器/攝像頭雲台偏航
+  float gimbal_pitch = 8;
+  uint32 trigger_effector_mask = 9; // 位掩碼：觸發指定索引作用器（0 = 不觸發）
+  PostureState requested_posture = 10; // UNSPECIFIED 表示維持當前姿態
+}
+
+message MissionTaskCmd {
+  repeated uint64 entity_ids = 1;
+  repeated uint64 org_ids = 2;        // 支持直接向編隊/組織下達任務意圖
+  TaskVerb task_verb = 3;
+  PostureState target_posture = 4;
+  repeated Vec3F64 waypoints_ecef = 5;
+  double zone_radius_m = 6;
+  float target_speed_mps = 7;
+  uint32 roe_policy = 8;
+  uint64 target_track_or_entity_id = 9;
+}
+
+message DesignateTargetCmd {
+  uint64 sensor_entity_id = 1;
+  uint64 target_track_id = 2;
+  repeated uint64 shooter_entity_ids = 3; // 偵打協同目標交接（Sensor-to-Shooter）
+}
+
+message EmbarkControlCmd {
+  uint64 carrier_entity_id = 1;
+  uint64 child_entity_id = 2;
+  bool launch = 3;                    // true=釋放出艙; false=回收歸建
+}
+
+message LeaseHeartbeatReq {
+  uint64 entity_id = 1;
+  string slot_id = 2;
+  uint64 lease_token = 3;
+}
+
+message SetEmconLevelCmd {
+  uint64 entity_id = 1;
+  EmconLevel emcon_level = 2;
+}
+
+message SetLocalControlModeCmd {
+  uint64 entity_id = 1;
+  string slot_id = 2;
+  bool use_onboard_ai = 3;
+}
+
+message SetTdlMembershipsCmd {
+  uint64 entity_id = 1;
+  repeated string tdl_nets = 2;
+}
+
+message SetPostureCmd {
+  uint64 entity_id = 1;
+  PostureState posture = 2;
+}
+
+message TriggerEffectorCmd {
+  uint64 entity_id = 1;
+  string slot_id = 2;
+  oneof aim {
+    Vec3F64 point_ecef = 10;
+    uint64 track_id = 11;
+    uint64 target_entity_id = 12;
+  }
+}
+
+message SetTimeScaleCmd {
+  bool pause = 1;
+  float requested_speed = 2;
+}
+
+message DirectorInterventionCmd {
+  string reason = 1;
+  string intervention_kind = 2; // e.g. "spawn_entity", "inject_fault", "weather_shift"
+  bytes params_json = 3;
+}
+
+message ReplaySeekReq {
+  bool enter_replay = 1;      // false 表示 Catch-up 切回實時態勢
+  uint64 target_tick = 2;
+  float replay_speed = 3;
+}
+
+message ForkSessionReq {
+  uint64 checkpoint_tick = 1;
+  string new_session_name = 2;
+}
+
+// --- 下行觀測、軍標與不可變事實事件 (Host Server -> Client) ---
+
+message SymbolSpec {
+  string pack_id = 1;
+  Affiliation affiliation = 2;
+  BattleDimension domain = 3;
+  EchelonLevel echelon = 4;
+  string function_code = 5;
+  float health_ratio = 6;
+  LinkState comms_state = 7;
+  ActiveControlMode control_mode = 8;
+  InfoKind info_certainty = 9;
+}
+
+message ObservedEntity {
+  uint64 track_or_entity_id = 1;  // 非 ACTUAL 目標必須為 per-faction 隔離 TrackId
+  InfoKind info_kind = 2;
+  ProvenanceKind provenance = 3;
+  uint64 observed_tick = 4;
+  float confidence = 5;
+  TransformECEF est_transform = 6;
+  Vec3F64 est_vel_ecef = 7;         // 供客戶端 PresentationTime 航位平滑插值使用
+  ImpactZone pos_uncertainty = 8;
+  SymbolSpec symbol = 9;
+  bytes asset_template_hash = 10;   // SHA-256 (32 bytes)
+  PostureState posture = 11;        // 當前作戰姿態（行軍/戰備/靜默/展開中）
+  uint64 embarked_in_parent = 12;   // 0 表示未搭載於母艦/載機
+}
+
+message ObservedSnapshotBatch {
+  uint64 server_tick = 1;
+  bool is_replay_frame = 2;
+  repeated ObservedEntity entities = 3;
+}
+
+message FactEvent {
+  uint64 tick = 1;
+  uint64 seq_in_tick = 2;
+  SyncTier min_tier = 3;
+  string source_kind = 4;     // "rule" | "player" | "agent" | "director"
+  string event_type = 5;
+  bytes payload_json = 6;
+}
+
+message FactEventBatch {
+  uint64 from_tick = 1;
+  uint64 to_tick = 2;
+  bool is_replay_stream = 3;
+  repeated FactEvent events = 4;
+}
+
+message ControlLeaseAck {
+  bool granted = 1;
+  uint64 entity_id = 2;
+  string slot_id = 3;
+  uint64 lease_token = 4;
+  ActiveControlMode active_mode = 5;
+  string reject_reason = 6;
+}
+
+enum GraphicKind {
+  GRAPHIC_KIND_UNSPECIFIED = 0;
+  GRAPHIC_KIND_MERGED_COVERAGE = 1; // 合併火力/感知/干擾覆蓋多邊形（含內外環）
+  GRAPHIC_KIND_TRAJECTORY = 2;      // 抽象彈道或機動航跡曲線
+  GRAPHIC_KIND_PHASE_LINE = 3;      // 階段控制線 / 作戰地境線
+  GRAPHIC_KIND_C2_LINK = 4;         // C2 通信鏈路拓撲連線
+  GRAPHIC_KIND_ZONE_POLYGON = 5;    // 禁飛/集結/AOE/IHL 受保護區域
+  GRAPHIC_KIND_ANNOTATION = 6;      // 用戶共享標註
+}
+
+message PolygonRingECEF {
+  repeated Vec3F64 points_ecef = 1;
+}
+
+message TacticalGraphic {
+  uint64 graphic_id = 1;
+  string layer_id = 2;
+  GraphicKind kind = 3;
+  Affiliation affiliation = 4;
+  InfoKind info_kind = 5;
+  string channel_id = 6;            // 如 "EM_JAMMING" / "KINETIC_STRUCTURAL" / "SENSOR"
+  repeated PolygonRingECEF outer_rings = 7;
+  repeated PolygonRingECEF hole_rings = 8;
+  string label = 9;
+  uint64 expire_tick = 10;          // 0 表示持久或直到顯式撤銷
+}
+
+message TacticalGraphicBatch {
+  uint64 server_tick = 1;
+  bool replace_layer = 2;
+  repeated TacticalGraphic graphics = 3;
+  repeated uint64 removed_graphic_ids = 4;
+}
+
+message TimeScaleSync {
+  uint64 server_tick = 1;
+  float requested_speed = 2;
+  float actual_speed = 3;
+  bool is_paused = 4;
+}
+
+message ReplayStatusAck {
+  bool accepted = 1;
+  string reject_reason = 2;
+  bool in_replay_mode = 3;
+  uint64 replay_tick = 4;
+  float replay_speed = 5;
+  uint64 earliest_available_tick = 6;
+  uint64 latest_available_tick = 7;
+}
+
+message ForkSessionAck {
+  bool accepted = 1;
+  string reject_reason = 2;
+  string session_name = 3;
+  uint64 forked_tick = 4;
+  string quic_addr = 5;
+  string cert_sha256 = 6;
+  bytes state_hash = 7;
+}
+
+// 可靠 QUIC Stream 下行統一信封（與上行 CommandEnvelope 對稱）
+message ServerEnvelope {
+  oneof payload {
+    ServerWelcome welcome = 1;
+    ObservedSnapshotBatch snapshot_batch = 2;
+    FactEventBatch fact_events = 3;
+    ControlLeaseAck lease_ack = 4;
+    TacticalGraphicBatch tactical_graphics = 5;
+    TimeScaleSync time_scale_sync = 6;
+    ReplayStatusAck replay_status = 7;
+    ForkSessionAck fork_ack = 8;
+  }
+}

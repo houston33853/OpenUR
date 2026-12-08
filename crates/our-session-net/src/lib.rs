@@ -27,7 +27,7 @@ pub use state_frame::{
     STATE_FRAME_RECORD_BYTES,
 };
 pub use telemetry::{ServerTelemetry, TelemetrySnapshot};
-pub use wire::{pb, PermissionMask, PROTOCOL_VERSION};
+pub use wire::{pb, ClientSessionRole, PermissionMask, PROTOCOL_VERSION};
 
 use std::net::SocketAddr;
 
@@ -42,6 +42,9 @@ pub enum SessionError {
 
     #[error("simulation kernel error: {0}")]
     Kernel(#[from] our_sim_kernel::KernelError),
+
+    #[error("rolling replay / fork error: {0}")]
+    Replay(#[from] our_replay_sdk::ReplayError),
 
     #[error("invalid StateFrame packet: {reason}")]
     InvalidStateFrame { reason: &'static str },

@@ -85,6 +85,8 @@ pub struct SessionMeta {
     pub permissions: PermissionMask,
     pub fixed_dt_ms: u64,
     pub server_addr: SocketAddr,
+    pub client_id: String,
+    pub auth_token: String,
 }
 
 enum OutboundReq {
@@ -113,7 +115,7 @@ impl DebugSessionBridge {
         initial_anchor_lla: LlaCoord,
         initial_half_extent_m: f64,
     ) -> Result<Self, DebugError> {
-        let (embedded, mut client, server_addr) = match mode {
+        let (embedded, mut client, server_addr, meta_client_id, meta_auth_token) = match mode {
             ConnectMode::LocalAutoLaunch {
                 server_bin,
                 scenario_path,
@@ -139,14 +141,14 @@ impl DebugSessionBridge {
                     &ready.cert_sha256,
                     pb::ClientHello {
                         protocol_version: PROTOCOL_VERSION,
-                        client_id,
+                        client_id: client_id.clone(),
                         auth_token: String::new(),
                         is_agent_client: false,
                         agent_role: pb::ActiveControlMode::ControlModeUnspecified as i32,
                     },
                 )
                 .await?;
-                (Some(handle), client, ready.quic_addr)
+                (Some(handle), client, ready.quic_addr, client_id, String::new())
             }
             ConnectMode::RemotePinned {
                 server_addr,
@@ -161,14 +163,14 @@ impl DebugSessionBridge {
                     &cert_sha256_hex,
                     pb::ClientHello {
                         protocol_version: PROTOCOL_VERSION,
-                        client_id,
-                        auth_token,
+                        client_id: client_id.clone(),
+                        auth_token: auth_token.clone(),
                         is_agent_client: false,
                         agent_role: pb::ActiveControlMode::ControlModeUnspecified as i32,
                     },
                 )
                 .await?;
-                (None, client, server_addr)
+                (None, client, server_addr, client_id, auth_token)
             }
             ConnectMode::RemoteCa {
                 server_addr,
@@ -183,14 +185,14 @@ impl DebugSessionBridge {
                     &ca_pem_path,
                     pb::ClientHello {
                         protocol_version: PROTOCOL_VERSION,
-                        client_id,
-                        auth_token,
+                        client_id: client_id.clone(),
+                        auth_token: auth_token.clone(),
                         is_agent_client: false,
                         agent_role: pb::ActiveControlMode::ControlModeUnspecified as i32,
                     },
                 )
                 .await?;
-                (None, client, server_addr)
+                (None, client, server_addr, client_id, auth_token)
             }
         };
 
@@ -202,6 +204,8 @@ impl DebugSessionBridge {
             permissions,
             fixed_dt_ms: welcome.fixed_dt_ms,
             server_addr,
+            client_id: meta_client_id,
+            auth_token: meta_auth_token,
         };
 
         let mut view_state = SandboxViewState::new(initial_anchor_lla, initial_half_extent_m);
@@ -503,6 +507,47 @@ impl DebugSessionBridge {
         ))
     }
 
+    /// Enter, scrub, change speed (`0.0` = paused scrub), or Catch-up (`enter_replay = false`)
+    /// on this session's independent `ReplayTime` stream (`1.4a.2`, `AC-023`).
+    pub fn replay_seek(
+        &self,
+        enter_replay: bool,
+        target_tick: u64,
+        replay_speed: f32,
+    ) -> Result<u64, DebugError> {
+        self.send_command(pb::command_envelope::Payload::ReplaySeek(
+            pb::ReplaySeekReq {
+                enter_replay,
+                target_tick,
+                replay_speed,
+            },
+        ))
+    }
+
+    /// Request online spawning of an isolated `Fork` room server at `checkpoint_tick` (`1.4a.2`, `AC-024`).
+    pub fn fork_session(
+        &self,
+        checkpoint_tick: u64,
+        new_session_name: &str,
+    ) -> Result<u64, DebugError> {
+        self.send_command(pb::command_envelope::Payload::ForkSession(
+            pb::ForkSessionReq {
+                checkpoint_tick,
+                new_session_name: new_session_name.to_owned(),
+            },
+        ))
+    }
+
+    /// Transfer ownership of an auto-launched local `our-server` process across a Fork room switch
+    /// so dropping the parent client connection does not kill the OS child process hosting the fork.
+    pub fn take_embedded_server(&mut self) -> Option<EmbeddedServerHandle> {
+        self._embedded.take()
+    }
+
+    pub fn attach_embedded_server(&mut self, handle: EmbeddedServerHandle) {
+        self._embedded = Some(handle);
+    }
+
     pub fn shutdown(&mut self) {
         self.alive.store(false, Ordering::Release);
         let _ = self.tx.try_send(OutboundReq::Shutdown);
@@ -585,7 +630,13 @@ async fn run_client_pump(
             _ = hb_interval.tick() => {
                 let active_leases: Vec<((u64, String), u64)> = state
                     .read()
-                    .map(|g| g.live.active_leases.iter().map(|(k, v)| (k.clone(), *v)).collect())
+                    .map(|g| {
+                        if g.is_in_replay_mode() {
+                            Vec::new()
+                        } else {
+                            g.live.active_leases.iter().map(|(k, v)| (k.clone(), *v)).collect()
+                        }
+                    })
                     .unwrap_or_default();
                 for ((entity_id, slot_id), lease_token) in active_leases {
                     let seq = next_seq.fetch_add(1, Ordering::Relaxed);

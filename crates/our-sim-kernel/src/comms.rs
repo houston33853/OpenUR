@@ -194,7 +194,26 @@ fn bearer_medium_compatible(
 }
 
 #[inline]
-fn hop_rtt_ms(dist_m: f64, kind: CommsBearerKind, emcon_a: EmconLevel, emcon_b: EmconLevel) -> u32 {
+fn jamming_arq_rtt_ms(jamming_ratio: f32) -> u32 {
+    if jamming_ratio < DEGRADED_JAMMING_RATIO {
+        0
+    } else {
+        let frac = ((jamming_ratio - DEGRADED_JAMMING_RATIO)
+            / (SEVERED_JAMMING_RATIO - DEGRADED_JAMMING_RATIO))
+            .clamp(0.0, 1.0);
+        (frac * 400.0) as u32
+    }
+}
+
+#[inline]
+fn hop_rtt_ms(
+    dist_m: f64,
+    kind: CommsBearerKind,
+    emcon_a: EmconLevel,
+    emcon_b: EmconLevel,
+    jam_a: f32,
+    jam_b: f32,
+) -> u32 {
     let speed = match kind {
         CommsBearerKind::UnderwaterAcoustic => SPEED_OF_SOUND_WATER_MPS,
         CommsBearerKind::RadioRf
@@ -207,7 +226,11 @@ fn hop_rtt_ms(dist_m: f64, kind: CommsBearerKind, emcon_a: EmconLevel, emcon_b: 
     } else {
         2
     };
-    prop_ms.saturating_add(framing_ms).max(1)
+    let arq_ms = jamming_arq_rtt_ms(jam_a.max(jam_b));
+    prop_ms
+        .saturating_add(framing_ms)
+        .saturating_add(arq_ms)
+        .max(1)
 }
 
 #[inline]
@@ -420,8 +443,14 @@ impl SimWorld {
                             if edge_bw == 0 {
                                 continue;
                             }
-                            let edge_rtt =
-                                hop_rtt_ms(dist_m, bi.kind(), ni.emcon_level, nj.emcon_level);
+                            let edge_rtt = hop_rtt_ms(
+                                dist_m,
+                                bi.kind(),
+                                ni.emcon_level,
+                                nj.emcon_level,
+                                ni.jamming_ratio,
+                                nj.jamming_ratio,
+                            );
 
                             let replace = match best_pair {
                                 None => true,
@@ -532,11 +561,12 @@ impl SimWorld {
                         .unwrap_or(0);
                     if sat_bw > 0 {
                         let rtt = SATCOM_GEO_BASE_RTT_MS
-                            + if n.emcon_level == EmconLevel::Charlie {
+                            .saturating_add(if n.emcon_level == EmconLevel::Charlie {
                                 40
                             } else {
                                 0
-                            };
+                            })
+                            .saturating_add(jamming_arq_rtt_ms(n.jamming_ratio));
                         let is_degraded =
                             classify_degraded(false, n.emcon_level, n.jamming_ratio, sat_bw, rtt);
                         let sat_state = PathState {
@@ -631,20 +661,134 @@ impl SimWorld {
             }
         }
 
+        // 2b. Resolve one-way C2 downlink / guard-channel reachability (`ALPHA` wake-up & `BRAVO` silent RX).
+        let mut resolved_downlink: Vec<(bool, u32)> = vec![(false, 0); nodes.len()];
+        for (idx, n) in nodes.iter().enumerate() {
+            if n.embarked_parent.is_some() {
+                continue;
+            }
+            if !n.power_intact {
+                continue;
+            }
+            if n.is_c2_anchor {
+                resolved_downlink[idx] = (true, 0);
+                continue;
+            }
+            if resolved[idx].link_state != LinkState::Lost {
+                resolved_downlink[idx] = (true, (resolved[idx].rtt_ms / 2).max(1));
+                continue;
+            }
+            if !n.intact || n.spec.bearers().is_empty() || n.jamming_ratio >= SEVERED_JAMMING_RATIO
+            {
+                continue;
+            }
+            let Some(site_v) = n.site else {
+                continue;
+            };
+
+            let mut best_one_way: Option<u32> = None;
+            // Direct one-way Satcom broadcast reception (possible even while RX-only `Alpha`/`Bravo`):
+            if site_v.zone == SpaceZoneId::GLOBAL
+                && !site_v.is_strictly_underwater
+                && n.spec
+                    .bearers()
+                    .iter()
+                    .any(|b| b.kind() == CommsBearerKind::Satcom)
+            {
+                let sat_one_way = ((SATCOM_GEO_BASE_RTT_MS
+                    .saturating_add(jamming_arq_rtt_ms(n.jamming_ratio)))
+                    / 2)
+                    .max(1);
+                best_one_way = Some(sat_one_way);
+            }
+
+            // One-hop broadcast from any connected TX-capable same-faction peer/anchor/relay:
+            for (u_idx, u_node) in nodes.iter().enumerate() {
+                if u_idx == idx
+                    || u_node.faction_id != n.faction_id
+                    || resolved[u_idx].link_state == LinkState::Lost
+                {
+                    continue;
+                }
+                let Some(site_u) = u_node.site else {
+                    continue;
+                };
+                if site_u.zone != site_v.zone {
+                    continue;
+                }
+                let dist_m = site_u.pos.distance_m(site_v.pos);
+                let mut cached_los: Option<bool> = None;
+                for bu in u_node.spec.bearers() {
+                    if bu.kind() == CommsBearerKind::Satcom {
+                        continue;
+                    }
+                    for bv in n.spec.bearers() {
+                        if bu.kind() != bv.kind() {
+                            continue;
+                        }
+                        let pair_range = bu.max_range_m().min(bv.max_range_m()) as f64;
+                        if dist_m > pair_range || !bearer_medium_compatible(bu.kind(), &site_u, &site_v)
+                        {
+                            continue;
+                        }
+                        if bu.requires_los() || bv.requires_los() {
+                            let clear = match cached_los {
+                                Some(c) => c,
+                                None => {
+                                    let los = self.env.query_los(
+                                        site_u.zone,
+                                        site_u.pos,
+                                        site_v.zone,
+                                        site_v.pos,
+                                        sim_time_sec,
+                                    )?;
+                                    if let Some(tile) = los.first_missing_tile {
+                                        missing_dem_tiles.insert(tile);
+                                    }
+                                    cached_los = Some(los.clear);
+                                    los.clear
+                                }
+                            };
+                            if !clear {
+                                continue;
+                            }
+                        }
+                        let hop_rtt = hop_rtt_ms(
+                            dist_m,
+                            bu.kind(),
+                            u_node.emcon_level,
+                            n.emcon_level,
+                            u_node.jamming_ratio,
+                            n.jamming_ratio,
+                        );
+                        let cand = (resolved[u_idx].rtt_ms / 2).saturating_add((hop_rtt / 2).max(1));
+                        best_one_way = Some(best_one_way.map_or(cand, |cur| cur.min(cand)));
+                    }
+                }
+            }
+
+            if let Some(ms) = best_one_way {
+                resolved_downlink[idx] = (true, ms.max(1));
+            }
+        }
+
         // 3. Resolve embarked children via hardwired deck umbilical to their parent carrier.
         for idx in 0..nodes.len() {
             let Some(parent_eid) = nodes[idx].embarked_parent else {
                 continue;
             };
             let n = &nodes[idx];
-            let functional = n.intact
-                && !n.spec.bearers().is_empty()
-                && emcon_allows_uplink(n.emcon_level)
-                && n.jamming_ratio < SEVERED_JAMMING_RATIO;
-            if !functional {
-                continue;
-            }
             if let Some(&parent_idx) = eid_to_global_idx.get(&parent_eid) {
+                if n.power_intact && n.intact {
+                    resolved_downlink[idx] = resolved_downlink[parent_idx];
+                }
+                let functional = n.intact
+                    && !n.spec.bearers().is_empty()
+                    && emcon_allows_uplink(n.emcon_level)
+                    && n.jamming_ratio < SEVERED_JAMMING_RATIO;
+                if !functional {
+                    continue;
+                }
                 let parent_res = resolved[parent_idx];
                 if parent_res.link_state != LinkState::Lost {
                     let own_bw: u64 = n
@@ -721,6 +865,7 @@ impl SimWorld {
         let mut link_events = Vec::new();
         for (idx, n) in nodes.iter().enumerate() {
             let res = resolved[idx];
+            let (dl_ok, dl_ms) = resolved_downlink[idx];
             let gnss_locked = resolved_gnss[idx];
             if let Ok(mut comms) = self.ecs.get::<&mut CommsRuntimeComponent>(n.handle) {
                 comms.link_state = res.link_state;
@@ -732,6 +877,8 @@ impl SimWorld {
                 comms.active_relay_hops = res.active_relay_hops;
                 comms.rtt_ms = res.rtt_ms;
                 comms.effective_bandwidth_bps = res.effective_bandwidth_bps;
+                comms.downlink_rx_available = dl_ok;
+                comms.downlink_one_way_ms = dl_ms;
                 comms.gnss_locked = gnss_locked;
                 if n.embarked_parent.is_some() {
                     comms.gnss_drift_offset_ecef = [0.0, 0.0, 0.0];

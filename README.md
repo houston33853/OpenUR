@@ -56,7 +56,8 @@ cargo test --workspace
 ### 3. 專題規範與運維運作（`docs/`）
 - [戰術教學演示、簡報視覺與復盤講評規範（BRIEFING_AND_VISUAL_PEDAGOGY）](docs/BRIEFING_AND_VISUAL_PEDAGOGY.md) — 圖地分離暗色底圖、「軍標↔編制」雙層聯動樹、射界扇形錐、3D 交戰包線球冠（WEZ）、章節書籤與溯源聲明徽標。
 - [作戰想定編排、演練導調與無頭評測規範（SCENARIO_AND_DIRECTOR_OPS）](docs/SCENARIO_AND_DIRECTOR_OPS.md) — `Catalog` vs `Scenario` 零硬編碼分離規範、8 維權限演練席位矩陣、導演干預確定性審計與多維評估卡。
-- [部署、配置、運維與 CLI 使用手冊（OPERATIONS_AND_CONFIG）](docs/OPERATIONS_AND_CONFIG.md) — 單機/專屬房拓撲、`our-schema-check` / `our-server` / `our-debug-2d` 命令手冊、[server.example.toml](config/server.example.toml) 配置、雙軌緩存、遙測端點與交接快照。
+- [部署、配置、運維與 CLI 使用手冊（OPERATIONS_AND_CONFIG）](docs/OPERATIONS_AND_CONFIG.md) — 單機/專屬房拓撲、`our-schema-check` / `our-server` / `our-debug-2d` / `our-viewport` 命令手冊、[server.example.toml](config/server.example.toml) 配置、雙軌緩存與遙測端點。
+- [第三方依賴治理、問題發現與上游改進（UPSTREAM_DEPENDENCIES）](docs/UPSTREAM_DEPENDENCIES.md) — 100% 原生（Vanilla）依賴引入清冊、`our_cesium_tiles` 符號隔離邊界，以及 `RmlUi 6.2` / `Cesium Native` / `Filament` 實證缺陷與上游 PR 改進建議。
 
 ### 4. 核心代碼與數據模組（Module Root READMEs）
 - [M1 `our-spatial`](crates/our-spatial/README.md) — 確定性 `f64` ECEF/LLA/ENU 座標基元、10 萬點 3D BVH、二階運動學、`.ourdem` 瓦片、四叉樹 LOS 與 `PolygonBooleanUnion` 範圍合併。
@@ -64,6 +65,10 @@ cargo test --workspace
 - [M3 `our-sim-kernel`](crates/our-sim-kernel/README.md) — 單寫者 8 階段確定性內核、多跳中繼、`ControlSlot` 租約降級、PNT 漂移、防洩漏 `TrackTable`、8 通道作用與 `WorldSnapshot`。
 - [M4a `our-session-net`](crates/our-session-net/README.md) — QUIC 雙通道房間網路、56B `StateFrame`、8 維權限 ACL、`AC-027` 防洩漏投影、背壓重同步與無頭 `our-server`。
 - [M4b `our-debug-2d`](crates/our-debug-2d/README.md) — 純 Rust `egui` 雙語 2D 態勢沙盤（組合軍標、`CoverageMerge` 渲染、只讀凍幀、警報下鑽閉環、遙控接管與導演干預）。
+- [M6 `our-viewport` (`viewport/`)](viewport/README.md) — C++20 + `Google Filament v1.81.1`（Metal / Vulkan）+ `Cesium Native v0.67.0`（WGS84 `OGC 3D Tiles 1.1`）+ 單一 `RmlUi 6.2` 聲明式介面視口（`2.1a.0–2.1a.3`，含 3 項離屏 CTest 與性能基準驗證）。
+- [M7a `our-replay-sdk`](crates/our-replay-sdk/README.md) — 有界 `RollingReplayBuffer` 檢查點環、獨立 `ReplayTime` 只讀回放游標、戰術章節索引與無頭時間旅行 `Fork` 內核。
+- [M7b `our-agent-sdk`](crates/our-agent-sdk/README.md) — 同構支援 `OnboardAI` 與 `SimulatedOperatorAI` 的異步外部策略 Agent SDK（`< 50` 行範例、策略耦合活性看門狗與硬體協議物理隔離）。
+- [Python Agent SDK `sdk/python`](sdk/python/README.md) — 與 Rust SDK 同構的純異步 Python QUIC Agent SDK（`aioquic`、證書 SHA-256 釘扎、`< 50` 行範例、跨語言故障注入驗證）。
 - [跨進程線協議契約（`proto/`）](proto/README.md) — `our_protocol.proto` 與 56B `StateFrame` 跨語言字節佈局規範。
 - [跨語言雙語包（`locales/`）](locales/README.md) — `zh-TW.toml` 與 `en-US.toml` 鍵與佔位符對等契約。
 - [產品化作戰想定庫（`scenarios/`）](scenarios/README.md) — 零硬編碼開局部署與演示想定編寫指南。

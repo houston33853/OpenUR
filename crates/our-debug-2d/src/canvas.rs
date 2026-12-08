@@ -90,7 +90,7 @@ pub fn render_tactical_canvas(
     }
 
     // Snapshot display data briefly while keeping painter lock-free.
-    let (displayed, active_tier, camera_enu, anchor_lla, half_extent_m, selected_unit) = {
+    let (displayed, active_tier, camera_enu, anchor_lla, half_extent_m, selected_unit, in_replay) = {
         let guard = bridge.state().read().expect("state poisoned");
         (
             guard.displayed().clone(),
@@ -99,6 +99,7 @@ pub fn render_tactical_canvas(
             guard.camera_anchor_lla,
             guard.view_half_extent_m,
             guard.selected_unit,
+            guard.is_in_replay_mode(),
         )
     };
 
@@ -152,7 +153,9 @@ pub fn render_tactical_canvas(
     }
 
     if response.secondary_clicked() {
-        if let Some(click_pos) = response.interact_pointer_pos() {
+        if in_replay {
+            *status_toast = Some(i18n.t(lang, "replay_readonly_hint").to_owned());
+        } else if let Some(click_pos) = response.interact_pointer_pos() {
             if let Some(sel) = selected_unit {
                 if !sel.is_track {
                     let [e, n] = proj.screen_to_en(click_pos);

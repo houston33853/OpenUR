@@ -193,7 +193,7 @@ fn four_mode_lifecycle_human_preemption_handback_and_mutex_contention() {
                 .unwrap(),
             ),
             initial_vel_ecef: None,
-            is_c2_anchor: false,
+            is_c2_anchor: true,
         })
         .unwrap();
     let usv_h = world.ecs_handle(usv_id).unwrap();
@@ -655,7 +655,7 @@ fn multi_slot_independence_watchdog_timeout_and_snapshot_continuity() {
                 .unwrap(),
             ),
             initial_vel_ecef: None,
-            is_c2_anchor: false,
+            is_c2_anchor: true,
         })
         .unwrap();
 

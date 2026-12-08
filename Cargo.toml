@@ -4,7 +4,9 @@ members = [
     "crates/our-spatial",
     "crates/our-schema",
     "crates/our-sim-kernel",
+    "crates/our-replay-sdk",
     "crates/our-session-net",
+    "crates/our-agent-sdk",
     "crates/our-debug-2d",
 ]
 

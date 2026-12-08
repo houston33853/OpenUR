@@ -1,0 +1,31 @@
+material {
+    name : our_pbr_globe_tile,
+    shadingModel : lit,
+    parameters : [
+        { type : sampler2d, name : baseColorMap },
+        { type : float4,    name : baseColorFactor },
+        { type : float,     name : metallic },
+        { type : float,     name : roughness },
+        { type : float,     name : reflectance }
+    ],
+    requires : [
+        uv0,
+        tangents,
+        color
+    ]
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        // Undo Filament's internal `1.0 - v` UV flip so top-down glTF 2.0 / stb_image RGBA8 rows
+        // (`TEXCOORD_0 = (0, 0)` at upper-left row 0) sample identically across Vulkan, Metal, and OpenGL.
+        vec2 uv = getUV0();
+        vec4 texel = texture(materialParams_baseColorMap, vec2(uv.x, 1.0 - uv.y));
+        vec4 base = texel * materialParams.baseColorFactor * getColor();
+        material.baseColor = base;
+        material.metallic = materialParams.metallic;
+        material.roughness = materialParams.roughness;
+        material.reflectance = materialParams.reflectance;
+    }
+}

@@ -6,7 +6,7 @@ OUR 專案的第一期純 Rust `egui` 雙語 2D 戰場態勢調試與可玩沙�
 
 - **`src/state.rs`（無 GUI 依賴純表現層狀態機 `SandboxViewState`）**：
   - 使用複合鍵 `EntityKey { is_track: bool, id: u64 }` 徹底隔離己方真實 `EntityId` 與陣營私有 `TrackId`；
-  - 分離後台實時收包狀態 `live` 與本地只讀定格快照 `frozen_snapshot`（`PresentationTime` 凍結期間網路持續收包，解凍瞬間零延遲追平最新拍）；
+  - 分離後台實時收包狀態 `live`、伺服器獨立回放流 `replay`（`is_replay_frame = true`）與本地只讀定格快照 `frozen_snapshot`（優先級 `frozen > replay > live`），自動索引防洩漏戰術章節里程碑 `ChapterMilestone` 並記錄在線分叉結果 `ForkRoomNotice`；
   - 維護 `ViewBookmark` 視角書籤棧（支撐「警報→下鑽→接管→返回」閉環）、顯式三通道 `CoverageMerge` 圖層開關、`> 2.0x` 高倍速搖桿接管回退守衛（`takeover_requires_speed_fallback`），並對高頻 `missing_dem_tile` 執行原地時間戳更新去重，防止淹沒真實戰術警報。
 - **`src/session.rs`（異步 QUIC 雙工橋 `DebugSessionBridge`）**：
   - 獨立網路線程同時消費可靠 Protobuf 流與不可靠 56B `StateFrame` 數據報；
@@ -18,7 +18,7 @@ OUR 專案的第一期純 Rust `egui` 雙語 2D 戰場態勢調試與可玩沙�
   - 先在 CPU 以 `f64` 計算 `LocalEnuFrame` 東北偏移再投影至螢幕像素（`CanvasProjection`），支持滾輪縮放、拖拽漫遊、`Strategic` 集群點擊下鑽、左鍵選取（自動跳過在艙子機）與右鍵保留單位海拔下發 `MoveWaypoints`；
   - 動態合成敵我框型、空地海符號、十級編制星杠、`Actual` 實線 vs `Observed` 虛線 + `ImpactZone` 誤差橢圓、`Historical` 半透明殘影、斷鏈紅 `X`、控制槽徽標與 `CoverageMerge` 外環/盲區孔洞環。
 - **`src/app.rs` & `src/main.rs`（零硬編碼四分欄交互介面）**：
-  - 頂部會話/倍速/`繁中 | EN` 即時熱切換/只讀凍幀（4px 琥珀色防呆邊框）/四級 `SyncTier` / 書籤返回欄；左側圖層與警報下鑽流；右側檢查器、`flight_primary` 接管與 `W/A/S/D` 操控、姿態/EMCON/任務動詞、航跡作用器指派，以及根據載入想定 `CatalogRegistry` 100% 動態生成的導演造兵與電磁壓制面板。
+  - 頂部會話/倍速/`繁中 | EN` 即時熱切換/只讀凍幀（4px 琥珀色防呆邊框）/四級 `SyncTier` / 書籤返回欄；底部 `ANALYSIS` 席位專屬 **`ReplayTime` 時間軸拖動滑桿（`0x/1x/4x/16x` + 4px 青色回看邊框 + 只讀指令防呆）、章節一鍵跳轉、`⑂ Fork` 分叉與一鍵連入分叉房間欄**（跨 `--local-mode` 自動移交內嵌服務端進程生命週期，見 [tests/replay_and_fork_1_4a2.rs](tests/replay_and_fork_1_4a2.rs)）；左側圖層與警報下鑽流；右側檢查器、`flight_primary` 接管與 `W/A/S/D` 操控、姿態/EMCON/任務動詞、航跡作用器指派，以及根據載入想定 `CatalogRegistry` 100% 動態生成的導演造兵與電磁壓制面板。
 
 ## 啟動與驗證方法
 

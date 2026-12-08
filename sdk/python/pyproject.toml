@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "our-agent-sdk"
+version = "0.1.0"
+description = "OUR (Open Unmanned waR) Pure Async QUIC External Policy Agent SDK (OnboardAI & SimulatedOperatorAI)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "GPL-3.0-only" }
+dependencies = [
+    "aioquic>=1.2.0",
+    "cryptography>=43.0.0",
+    "grpcio-tools>=1.66.0",
+    "protobuf>=5.28.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["our_agent_sdk*"]

@@ -426,6 +426,26 @@ message TimeScaleSync {
   bool is_paused = 4;
 }
 
+message ReplayStatusAck {
+  bool accepted = 1;
+  string reject_reason = 2;
+  bool in_replay_mode = 3;
+  uint64 replay_tick = 4;
+  float replay_speed = 5;
+  uint64 earliest_available_tick = 6;
+  uint64 latest_available_tick = 7;
+}
+
+message ForkSessionAck {
+  bool accepted = 1;
+  string reject_reason = 2;
+  string session_name = 3;
+  uint64 forked_tick = 4;
+  string quic_addr = 5;
+  string cert_sha256 = 6;
+  bytes state_hash = 7;
+}
+
 // 可靠 QUIC Stream 下行統一信封（與上行 CommandEnvelope 對稱）
 message ServerEnvelope {
   oneof payload {
@@ -435,5 +455,7 @@ message ServerEnvelope {
     ControlLeaseAck lease_ack = 4;
     TacticalGraphicBatch tactical_graphics = 5;
     TimeScaleSync time_scale_sync = 6;
+    ReplayStatusAck replay_status = 7;
+    ForkSessionAck fork_ack = 8;
   }
 }

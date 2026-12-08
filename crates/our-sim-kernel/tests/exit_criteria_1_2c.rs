@@ -422,6 +422,7 @@ fn exit_criterion_1_2c_mountain_relay_takeover_jamming_fallback_and_pnt_drift() 
                     30_000.0,
                 )
                 .unwrap(),
+                reason: "denial_101".to_owned(),
             },
         })
         .unwrap();
@@ -523,7 +524,10 @@ fn exit_criterion_1_2c_mountain_relay_takeover_jamming_fallback_and_pnt_drift() 
             target_tick: 89,
             client_seq: 70,
             source_entity_id: 1,
-            command: KernelCommand::ClearGnssDenialZone { zone_id: 101 },
+            command: KernelCommand::ClearGnssDenialZone {
+                zone_id: 101,
+                reason: "clear_101".to_owned(),
+            },
         })
         .unwrap();
     let r89 = world.step_one_tick().unwrap();
@@ -646,8 +650,12 @@ fn build_12c_envelopes(
                     zone_id: 1,
                     area: BoundingSphereEcef::try_new(SpaceZoneId::GLOBAL, denial_center, 40_000.0)
                         .unwrap(),
+                    reason: "fuzz_denial".to_owned(),
                 },
-                Fuzz12cOp::ClearDenialZone => KernelCommand::ClearGnssDenialZone { zone_id: 1 },
+                Fuzz12cOp::ClearDenialZone => KernelCommand::ClearGnssDenialZone {
+                    zone_id: 1,
+                    reason: "fuzz_clear".to_owned(),
+                },
             };
             KernelInputEnvelope {
                 target_tick: *tick,
@@ -856,6 +864,7 @@ proptest! {
                     zone_id: 777,
                     area: BoundingSphereEcef::try_new(SpaceZoneId::GLOBAL, denial_center, 80_000.0)
                         .unwrap(),
+                    reason: "fork_denial".to_owned(),
                 },
             })
             .unwrap();
@@ -954,6 +963,7 @@ fn exit_criterion_1_2c_multi_node_relay_swarm_and_gnss_denial_scale_check() {
                     25_000.0,
                 )
                 .unwrap(),
+                reason: "scale_denial".to_owned(),
             },
         })
         .unwrap();

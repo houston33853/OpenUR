@@ -15,7 +15,7 @@ use our_spatial::{ecef_to_lla, lla_to_ecef, EcefPos, LlaCoord};
 
 use crate::canvas::render_tactical_canvas;
 use crate::i18n::{I18nCatalog, Lang};
-use crate::session::DebugSessionBridge;
+use crate::session::{ConnectMode, DebugSessionBridge};
 use crate::state::EntityKey;
 use crate::symbology::control_mode_badge_localized;
 
@@ -77,6 +77,8 @@ pub struct SandboxDebugApp {
     manual_climb: f32,
     effector_shooter_id: Option<u64>,
     effector_slot_id: String,
+    scrub_tick_draft: u64,
+    last_notified_fork_addr: Option<String>,
     status_toast: Option<String>,
 }
 
@@ -119,6 +121,8 @@ impl SandboxDebugApp {
             manual_climb: 0.0,
             effector_shooter_id: None,
             effector_slot_id: initial_slot,
+            scrub_tick_draft: 0,
+            last_notified_fork_addr: None,
             status_toast: None,
         }
     }
@@ -134,6 +138,7 @@ impl SandboxDebugApp {
             requested_speed,
             is_paused,
             is_frozen,
+            in_replay,
             active_tier,
             top_bookmark,
             last_lease_notice,
@@ -145,6 +150,7 @@ impl SandboxDebugApp {
                 state.live.requested_speed,
                 state.live.is_paused,
                 state.is_presentation_frozen(),
+                state.is_in_replay_mode(),
                 state.active_tier,
                 state.bookmark_stack.last().map(|b| b.name.clone()),
                 state.live.last_lease_notice.clone(),
@@ -184,26 +190,30 @@ impl SandboxDebugApp {
             }
             ui.separator();
 
-            let pause_label = if is_paused {
-                self.i18n.t(lang, "hud_resume")
-            } else {
-                self.i18n.t(lang, "hud_pause")
-            };
-            if ui.button(pause_label).clicked() {
-                if let Err(err) = self.bridge.set_time_scale(!is_paused, requested_speed) {
-                    self.set_toast(err.to_string());
-                }
-            }
-            let spd_s = format!("{actual_speed:.2}");
-            ui.label(self.i18n.tf(lang, "hud_speed", &[("speed", &spd_s)]));
-            for spd in [0.5_f32, 1.0, 4.0, 16.0] {
-                let selected = !is_paused && (requested_speed - spd).abs() < 0.05;
-                if ui.selectable_label(selected, format!("{spd}x")).clicked() {
-                    if let Err(err) = self.bridge.set_time_scale(false, spd) {
+            // While viewing historical `ReplayTime`, disable live room clock mutations so the
+            // operator uses the dedicated bottom `ReplayTime` speed bar (`AC-023`).
+            ui.add_enabled_ui(!in_replay, |ui| {
+                let pause_label = if is_paused {
+                    self.i18n.t(lang, "hud_resume")
+                } else {
+                    self.i18n.t(lang, "hud_pause")
+                };
+                if ui.button(pause_label).clicked() {
+                    if let Err(err) = self.bridge.set_time_scale(!is_paused, requested_speed) {
                         self.set_toast(err.to_string());
                     }
                 }
-            }
+                let spd_s = format!("{actual_speed:.2}");
+                ui.label(self.i18n.tf(lang, "hud_speed", &[("speed", &spd_s)]));
+                for spd in [0.5_f32, 1.0, 4.0, 16.0] {
+                    let selected = !is_paused && (requested_speed - spd).abs() < 0.05;
+                    if ui.selectable_label(selected, format!("{spd}x")).clicked() {
+                        if let Err(err) = self.bridge.set_time_scale(false, spd) {
+                            self.set_toast(err.to_string());
+                        }
+                    }
+                }
+            });
 
             ui.separator();
             let freeze_text = if is_frozen {
@@ -418,7 +428,15 @@ impl SandboxDebugApp {
     fn render_right_panel(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         let meta = self.bridge.meta().clone();
-        let (selected, active_leases, requires_fallback, units, camera_center_ecef, bookmark_nonempty) = {
+        let (
+            selected,
+            active_leases,
+            requires_fallback,
+            units,
+            camera_center_ecef,
+            bookmark_nonempty,
+            in_replay,
+        ) = {
             let state = self.bridge.state().read().expect("state poisoned");
             let snap = state.displayed();
             let sel_entry = state
@@ -431,6 +449,7 @@ impl SandboxDebugApp {
                 snap.units.clone(),
                 state.local_en_to_ecef(0.0, 0.0),
                 !state.bookmark_stack.is_empty(),
+                state.is_in_replay_mode(),
             )
         };
 
@@ -489,7 +508,12 @@ impl SandboxDebugApp {
             }
 
             ui.separator();
-            if !unit.key.is_track {
+            if in_replay {
+                ui.colored_label(
+                    Color32::from_rgb(120, 225, 255),
+                    self.i18n.t(lang, "replay_readonly_hint"),
+                );
+            } else if !unit.key.is_track {
                 let unit_alt_m = ecef_to_lla(unit.pos_ecef)
                     .map(|l| l.alt_m())
                     .unwrap_or(1_500.0);
@@ -513,7 +537,7 @@ impl SandboxDebugApp {
             );
         }
 
-        if meta.permissions.contains(PermissionMask::DIRECTING) {
+        if meta.permissions.contains(PermissionMask::DIRECTING) && !in_replay {
             ui.separator();
             self.render_director_panel(ui, &meta, camera_center_ecef);
         }
@@ -891,6 +915,246 @@ impl SandboxDebugApp {
         }
     }
 
+    fn render_bottom_replay_bar(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let (replay_status, chapters, fork_notice, anchor_lla, half_extent_m) = {
+            let state = self.bridge.state().read().expect("state poisoned");
+            (
+                state.replay_status.clone(),
+                state.chapters.clone(),
+                state.last_fork_notice.clone(),
+                state.camera_anchor_lla,
+                state.view_half_extent_m,
+            )
+        };
+
+        if let Some(ref reason) = replay_status.last_reject_reason {
+            let msg = self
+                .i18n
+                .tf(lang, "toast_replay_rejected", &[("reason", reason)]);
+            self.set_toast(msg);
+            if let Ok(mut g) = self.bridge.state().write() {
+                g.replay_status.last_reject_reason = None;
+            }
+        }
+
+        if let Some(ref fk) = fork_notice {
+            if fk.accepted && self.last_notified_fork_addr.as_deref() != Some(&fk.quic_addr) {
+                self.last_notified_fork_addr = Some(fk.quic_addr.clone());
+                let t_s = fk.forked_tick.to_string();
+                let msg = self.i18n.tf(
+                    lang,
+                    "toast_fork_ready",
+                    &[
+                        ("name", &fk.session_name),
+                        ("tick", &t_s),
+                        ("addr", &fk.quic_addr),
+                    ],
+                );
+                self.set_toast(msg);
+            } else if !fk.accepted && !fk.reject_reason.is_empty() {
+                let msg = self
+                    .i18n
+                    .tf(lang, "toast_fork_rejected", &[("reason", &fk.reject_reason)]);
+                self.set_toast(msg);
+                if let Ok(mut g) = self.bridge.state().write() {
+                    if let Some(ref mut n) = g.last_fork_notice {
+                        n.reject_reason.clear();
+                    }
+                }
+            }
+        }
+
+        let earliest = replay_status.earliest_available_tick;
+        let latest = replay_status.latest_available_tick.max(earliest);
+        let active_tick = if replay_status.in_replay_mode {
+            replay_status.replay_tick.clamp(earliest, latest)
+        } else {
+            latest
+        };
+        self.scrub_tick_draft = active_tick;
+
+        let mut join_fork_target: Option<(std::net::SocketAddr, String, u64)> = None;
+
+        ui.horizontal_wrapped(|ui| {
+            if replay_status.in_replay_mode {
+                let t_s = replay_status.replay_tick.to_string();
+                let spd_s = format!("{:.1}", replay_status.replay_speed);
+                let badge = self.i18n.tf(
+                    lang,
+                    "replay_bar_replay_badge",
+                    &[("tick", &t_s), ("speed", &spd_s)],
+                );
+                ui.colored_label(
+                    Color32::from_rgb(95, 225, 255),
+                    RichText::new(badge).strong(),
+                );
+                if ui
+                    .button(RichText::new(self.i18n.t(lang, "replay_btn_catchup")).strong())
+                    .clicked()
+                {
+                    if let Err(err) = self.bridge.replay_seek(false, latest, 1.0) {
+                        self.set_toast(err.to_string());
+                    }
+                }
+            } else {
+                ui.colored_label(
+                    Color32::from_rgb(120, 235, 145),
+                    RichText::new(self.i18n.t(lang, "replay_bar_live_badge")).strong(),
+                );
+                if ui.button(self.i18n.t(lang, "replay_btn_enter")).clicked() {
+                    let jump_back = latest.saturating_sub(200).max(earliest);
+                    if let Err(err) = self.bridge.replay_seek(true, jump_back, 0.0) {
+                        self.set_toast(err.to_string());
+                    }
+                }
+            }
+
+            ui.separator();
+            let slider_resp = ui.add(
+                egui::Slider::new(&mut self.scrub_tick_draft, earliest..=latest)
+                    .show_value(true),
+            );
+            if slider_resp.changed() {
+                let spd = if replay_status.in_replay_mode {
+                    replay_status.replay_speed
+                } else {
+                    0.0
+                };
+                if let Err(err) = self.bridge.replay_seek(true, self.scrub_tick_draft, spd) {
+                    self.set_toast(err.to_string());
+                }
+            }
+
+            for (spd, label) in [(0.0_f32, "⏸ 0x"), (1.0, "1x"), (4.0, "4x"), (16.0, "16x")] {
+                let selected = replay_status.in_replay_mode
+                    && (replay_status.replay_speed - spd).abs() < 0.05;
+                if ui.selectable_label(selected, label).clicked() {
+                    let target = if replay_status.in_replay_mode {
+                        replay_status.replay_tick
+                    } else {
+                        latest.saturating_sub(200).max(earliest)
+                    };
+                    if let Err(err) = self.bridge.replay_seek(true, target, spd) {
+                        self.set_toast(err.to_string());
+                    }
+                }
+            }
+
+            ui.separator();
+            ui.label(self.i18n.t(lang, "replay_chapter_label"));
+            let mut jump_chapter_tick: Option<u64> = None;
+            let selected_chapter_txt = if chapters.is_empty() {
+                self.i18n.t(lang, "replay_chapter_none").to_owned()
+            } else {
+                format!("({})", chapters.len())
+            };
+            egui::ComboBox::from_id_salt("replay_chapter_combo")
+                .selected_text(selected_chapter_txt)
+                .show_ui(ui, |ui| {
+                    for ch in chapters.iter().rev() {
+                        if ch.tick < earliest || ch.tick > latest {
+                            continue;
+                        }
+                        let ev_lbl = self.i18n.event_label(lang, &ch.event_type);
+                        let item = match ch.related_entity_id {
+                            Some(eid) => format!("[T{}] {} #{}", ch.tick, ev_lbl, eid),
+                            None => format!("[T{}] {}", ch.tick, ev_lbl),
+                        };
+                        if ui.selectable_label(false, item).clicked() {
+                            jump_chapter_tick = Some(ch.tick);
+                        }
+                    }
+                });
+            if let Some(ch_t) = jump_chapter_tick {
+                if let Err(err) = self.bridge.replay_seek(true, ch_t, 0.0) {
+                    self.set_toast(err.to_string());
+                }
+            }
+
+            ui.separator();
+            let fork_tick_s = active_tick.to_string();
+            let fork_btn = self
+                .i18n
+                .tf(lang, "replay_btn_fork", &[("tick", &fork_tick_s)]);
+            if ui.button(fork_btn).clicked() {
+                let name = format!("fork-t{active_tick}");
+                if let Err(err) = self.bridge.fork_session(active_tick, &name) {
+                    self.set_toast(err.to_string());
+                }
+            }
+
+            if let Some(ref fk) = fork_notice {
+                if fk.accepted {
+                    if let Ok(parsed_addr) = fk.quic_addr.parse::<std::net::SocketAddr>() {
+                        let join_lbl = self
+                            .i18n
+                            .tf(lang, "replay_btn_join_fork", &[("addr", &fk.quic_addr)]);
+                        if ui
+                            .button(
+                                RichText::new(join_lbl)
+                                    .color(Color32::BLACK)
+                                    .background_color(Color32::from_rgb(130, 235, 190)),
+                            )
+                            .clicked()
+                        {
+                            join_fork_target =
+                                Some((parsed_addr, fk.cert_sha256.clone(), fk.forked_tick));
+                        }
+                    }
+                }
+            }
+        });
+
+        if let Some((addr, cert_sha256_hex, forked_tick)) = join_fork_target {
+            let preserved_prefs = self.bridge.state().read().ok().map(|st| {
+                (
+                    st.active_tier,
+                    st.enable_coverage_merge,
+                    st.layer_sensor,
+                    st.layer_comms,
+                    st.layer_effectors,
+                )
+            });
+            let meta = self.bridge.meta().clone();
+            let mode = ConnectMode::RemotePinned {
+                server_addr: addr,
+                server_name: "localhost".to_owned(),
+                cert_sha256_hex,
+                auth_token: meta.auth_token,
+                client_id: format!("{}-fork", meta.client_id),
+            };
+            match DebugSessionBridge::connect_blocking(mode, anchor_lla, half_extent_m) {
+                Ok(mut new_bridge) => {
+                    if let Some((tier, cov, ls, lc, le)) = preserved_prefs {
+                        if let Ok(mut guard) = new_bridge.state().write() {
+                            guard.active_tier = tier;
+                            guard.enable_coverage_merge = cov;
+                            guard.layer_sensor = ls;
+                            guard.layer_comms = lc;
+                            guard.layer_effectors = le;
+                        }
+                        let _ = new_bridge.sync_subscription_from_state();
+                    }
+                    if let Some(embedded) = self.bridge.take_embedded_server() {
+                        new_bridge.attach_embedded_server(embedded);
+                    }
+                    self.bridge = new_bridge;
+                    self.last_notified_fork_addr = None;
+                    let addr_s = addr.to_string();
+                    let t_s = forked_tick.to_string();
+                    let msg = self.i18n.tf(
+                        lang,
+                        "toast_joined_fork",
+                        &[("addr", &addr_s), ("tick", &t_s)],
+                    );
+                    self.set_toast(msg);
+                }
+                Err(err) => self.set_toast(err.to_string()),
+            }
+        }
+    }
+
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -904,11 +1168,29 @@ impl SandboxDebugApp {
                 i.key_down(Key::D),
             )
         });
-        if space {
-            if let Ok(state) = self.bridge.state().read() {
-                let _ = self
-                    .bridge
-                    .set_time_scale(!state.live.is_paused, state.live.requested_speed);
+        let replay_snapshot = self.bridge.state().read().ok().map(|st| {
+            (
+                st.is_in_replay_mode(),
+                st.replay_status.replay_tick,
+                st.replay_status.replay_speed,
+                st.live.is_paused,
+                st.live.requested_speed,
+            )
+        });
+        if let Some((in_replay, replay_tick, replay_speed, live_paused, live_speed)) =
+            replay_snapshot
+        {
+            if in_replay {
+                // In `ReplayTime` mode, `Space` pauses/resumes local `ReplayTime` (`0.0x <-> 1.0x`)
+                // and `W/A/S/D` flight inputs are suppressed (`AC-023`).
+                if space {
+                    let next_spd = if replay_speed < 0.05 { 1.0 } else { 0.0 };
+                    let _ = self.bridge.replay_seek(true, replay_tick, next_spd);
+                }
+                return;
+            }
+            if space {
+                let _ = self.bridge.set_time_scale(!live_paused, live_speed);
             }
         }
         if !(w || s || a || d) {
@@ -957,16 +1239,27 @@ impl eframe::App for SandboxDebugApp {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
         self.handle_keyboard_shortcuts(ui.ctx());
 
-        let is_frozen = self
+        let (is_frozen, in_replay) = self
             .bridge
             .state()
             .read()
-            .map(|s| s.is_presentation_frozen())
-            .unwrap_or(false);
+            .map(|s| (s.is_presentation_frozen(), s.is_in_replay_mode()))
+            .unwrap_or((false, false));
+        let has_analysis = self
+            .bridge
+            .meta()
+            .permissions
+            .contains(PermissionMask::ANALYSIS);
 
         egui::Panel::top("top_hud").show(ui, |ui| {
             self.render_top_hud(ui);
         });
+
+        if has_analysis {
+            egui::Panel::bottom("bottom_replay_bar").show(ui, |ui| {
+                self.render_bottom_replay_bar(ui);
+            });
+        }
 
         egui::Panel::left("left_layers_alerts")
             .default_size(285.0)
@@ -990,6 +1283,14 @@ impl eframe::App for SandboxDebugApp {
                     rect,
                     0.0,
                     Stroke::new(4.0, Color32::from_rgb(245, 200, 70)),
+                    egui::StrokeKind::Inside,
+                );
+            } else if in_replay {
+                let rect = ui.max_rect().shrink(2.0);
+                ui.painter().rect_stroke(
+                    rect,
+                    0.0,
+                    Stroke::new(4.0, Color32::from_rgb(75, 215, 255)),
                     egui::StrokeKind::Inside,
                 );
             }

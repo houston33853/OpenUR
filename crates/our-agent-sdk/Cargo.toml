@@ -1,0 +1,23 @@
+[package]
+name = "our-agent-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "M7b: Non-blocking async external policy Agent SDK supporting OnboardAI and SimulatedOperatorAI over QUIC"
+
+[dependencies]
+glam.workspace = true
+our-schema = { path = "../our-schema" }
+our-session-net = { path = "../our-session-net" }
+our-sim-kernel = { path = "../our-sim-kernel" }
+our-spatial = { path = "../our-spatial" }
+quinn.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -10,6 +10,7 @@
 > - **想定編排、演練導調與評估運作規範**：見 [SCENARIO_AND_DIRECTOR_OPS.md](../SCENARIO_AND_DIRECTOR_OPS.md)
 > - **戰術教學演示與簡報視覺規範**：見 [BRIEFING_AND_VISUAL_PEDAGOGY.md](../BRIEFING_AND_VISUAL_PEDAGOGY.md)
 > - **部署、配置範本與運維觀測規範**：見 [OPERATIONS_AND_CONFIG.md](../OPERATIONS_AND_CONFIG.md)
+> - **第三方依賴治理與上游 PR 建議**：見 [UPSTREAM_DEPENDENCIES.md](../UPSTREAM_DEPENDENCIES.md)
 > - **決策理由、踩坑教訓與驗證基準**：見 [DESIGN_RATIONALE_AND_VERIFICATION.md](DESIGN_RATIONALE_AND_VERIFICATION.md)
 > - **核心專業術語英繁對照字典**：見 [TERMINOLOGY_ZH_TW.md](../design/TERMINOLOGY_ZH_TW.md)
 
@@ -55,19 +56,24 @@ flowchart BT
     M4["M4: our-session-net (C/S 雙通道 + 分層訂閱/AOI + 槽位鎖 + 權限過濾)"]
     M5["M5: our-asset-stream (單體資產按需下載 + LRU 快取 + A0-A5 佔位調度)"]
     M6["M6: our-client-viewport (C++20 3D 地球視口 + 外置攝像頭 + 純表演渲染)"]
-    M7["M7: our-replay-agent-sdk (獨立時間軸復盤 Fork + 異步外部策略 SDK / Wasm)"]
+    M7A["M7a: our-replay-sdk (有界檢查點環 RollingReplayBuffer + ReplayCursor + 時間旅行 Fork)"]
+    M7B["M7b: our-agent-sdk (異步外部策略 Agent SDK / Wasm 沙箱)"]
 
     M1 --> M2
     M1 --> M3
     M2 --> M3
+    M1 --> M7A
+    M2 --> M7A
+    M3 --> M7A
     M1 --> M4
     M3 --> M4
+    M7A --> M4
     M1 --> M5
     M2 --> M5
     M4 --> M6
     M5 --> M6
-    M3 --> M7
-    M4 --> M7
+    M3 --> M7B
+    M4 --> M7B
 ```
 
 ---
@@ -90,17 +96,23 @@ flowchart BT
 ```text
 OpenUR/
 ├── README.md                 # 專案入口與全倉庫文檔索引
-├── docs/                     # 工程規格與設計文檔（不放置 docs/README.md）
-│   ├── REQUIREMENTS.md
-│   ├── FUNCTIONAL_MINDMAP.md
-│   ├── UX_AND_MULTI_ECHELON_OPS.md
-│   ├── INFO_WAR_AND_COMMS.md
-│   ├── ARCHITECTURE.md
-│   ├── DOMAIN_AND_DATA_MODEL.md
-│   ├── DYNAMIC_ARCHITECTURE.md
+├── docs/                     # 工程規格與設計文檔（不放置 docs/**/README.md）
+│   ├── BRIEFING_AND_VISUAL_PEDAGOGY.md
 │   ├── OPERATIONS_AND_CONFIG.md
-│   ├── ROADMAP.md
-│   └── DESIGN_RATIONALE_AND_VERIFICATION.md
+│   ├── SCENARIO_AND_DIRECTOR_OPS.md
+│   ├── UPSTREAM_DEPENDENCIES.md
+│   ├── design/
+│   │   ├── REQUIREMENTS.md
+│   │   ├── FUNCTIONAL_MINDMAP.md
+│   │   ├── TERMINOLOGY_ZH_TW.md
+│   │   ├── UX_AND_MULTI_ECHELON_OPS.md
+│   │   └── INFO_WAR_AND_COMMS.md
+│   └── architecture/
+│       ├── ARCHITECTURE.md
+│       ├── DOMAIN_AND_DATA_MODEL.md
+│       ├── DYNAMIC_ARCHITECTURE.md
+│       ├── ROADMAP.md
+│       └── DESIGN_RATIONALE_AND_VERIFICATION.md
 ├── proto/                    # 跨語言唯一線協議契約（README.md + our_protocol.proto）
 ├── Cargo.toml                # Rust Workspace（無頭權威內核與網路層）
 ├── crates/
@@ -108,11 +120,17 @@ OpenUR/
 │   ├── our-schema/           # M2: 三層開放 Schema、SHA-256 校驗與資產規範工具
 │   ├── our-sim-kernel/       # M3: hecs 混合內核、固定步長時鐘、三層能力與規則系統
 │   ├── our-session-net/      # M4: quinn QUIC、our-server 房間、分層訂閱與權限過濾
-│   ├── our-replay-sdk/       # M7: 時間旅行錄像/Fork、異步 Agent SDK、wasmtime 沙箱
+│   ├── our-replay-sdk/       # M7a: 滾動檢查點環、只讀 ReplayCursor、章節索引與時間旅行 Fork
+│   ├── our-agent-sdk/        # M7b: 異步外部策略 Agent SDK（1.4b）與 wasmtime 沙箱
 │   └── our-debug-2d/         # 開發期純 Rust egui 2D 態勢調試視口
+├── sdk/
+│   └── python/               # 跨語言純異步 Python QUIC Agent SDK（aioquic + protobuf + 56B StateFrame）
 └── viewport/                 # C++20 + CMake 跨平台 3D 表現視口
-    ├── asset-stream/         # M5: 單體資產按需 HTTP Range 下載 + LRU 快取 + A0-A5 佔位調度
-    └── app/                  # M6: Cesium Native + Google Filament PBR 渲染 + Dear ImGui + 外置攝像頭
+    ├── CMakeLists.txt        # FetchContent (Filament/FreeType/RmlUi) + matc 全平台材質編譯
+    ├── CMakePresets.json     # debug / release 與 compile_commands.json 導出預設
+    ├── cmake/                # bootstrap_cesium_native.sh + 符號隔離 cesium_bridge 子目錄
+    ├── tools/                # our-gen-wgs84-tileset（獨立離線 WGS84 3D Tiles 1.1 生成器）
+    └── app/                  # M6: materials/ + ui/ (.rml/.rcss) + src/ (Filament/Cesium/RmlUi) + tests/
 ```
 
 ### 4.2 技術選型結論（已拍板與待預研驗證項）
@@ -121,6 +139,6 @@ OpenUR/
 |---|---|---|
 | **無頭內核與網路 (`M1–M4, M7`)** | **Rust (Stable)** + `hecs` + `glam` + `libm` + `quinn` + `serde`/`postcard` + `wasmtime` | 零 GC、與 C++ 同級算力、編譯期消除數據競爭、`libm` 保障跨架構（Apple Silicon / x86_64）浮點位級一致；`hecs` 保持顯式控制無黑盒調度。 |
 | **跨進程線協議 (`proto/`)** | **混合單一入口契約**：Protobuf 承載控制/事件/元數據 + 定長端序受檢二進位批量載荷承載高頻 `StateFrame` | 兼顧 Protobuf 的多態安全、跨語言易用性與 C `struct` 級的零分配批量吞吐（詳見 [DESIGN_RATIONALE_AND_VERIFICATION.md](DESIGN_RATIONALE_AND_VERIFICATION.md#二關鍵技術權衡與可行性分析)）。 |
-| **3D 地球與表現視口 (`M5–M6`)** | **C++20 + `Cesium Native` (`3D Tiles 1.1`) + `Google Filament` (Apache 2.0) + `Dear ImGui`** | **已拍板採用 `Google Filament`**（原生 macOS Metal + 跨平台 Vulkan、開箱即用工作室級 PBR / 級聯陰影 CSM / IBL / TAA 與畫質分級預設，契合 FP/TP 高光影需求）；`Cesium Native` 瓦片調度與網格疊加橋接層可參考 `vsgCs` 設計模式實作薄層適配。明確淘汰 UE5（EULA 與 GPL-3.0 衝突）與 Godot 4（單精度與引擎冗餘）。 |
+| **3D 地球與表現視口 (`M5–M6`)** | **C++20 + `Cesium Native` (`3D Tiles 1.1`) + `Google Filament` (Apache 2.0) + `RmlUi` (MIT)** | **已拍板採用 `Google Filament`**（上層 C++20 平台無關，Linux/Windows/Android 原生 Vulkan、macOS/iOS 原生 Metal，`matc --platform all` 單一 `.mat` 編譯全平台通用 `.filamat`）+ **`RmlUi` 作為唯一統一 UI 系統**（`.rml/.rcss` + C++ `DataModel` 統一承載正式戰術 UI、OpenXR 空間面板與 `F12` 引擎診斷，於 `2.1a.3` 徹底移除啟動期臨時 `Dear ImGui`，杜絕雙 UI 庫並存）；明確淘汰 UE5（EULA 與 GPL-3.0 衝突）、Godot 4（單精度與引擎冗餘）與內嵌瀏覽器（IPC 幀延遲與膨脹）。 |
 | **3D 資產與生成標準** | **`glTF 2.0 (`.glb`)` + `KTX2` (BasisU) + `Meshopt`** | 100% 原生對接 `3D Tiles 1.1` 及主流 AI 3D 生成工具鏈；配合內容管線統一尺度、軸向、代理盒與攝像頭掛點規範。 |
 | **地形與通視後端 (`M3`)** | **按需拉取分塊權威 DEM/海底網格 + 分層 Min-Max 四叉樹射線加速** | 放棄全球 30m 打包入倉；基礎低精全球輪廓 + 戰區高精度按需緩存，平衡零負擔啟動與低空 LOS 精度。 |

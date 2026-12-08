@@ -19,6 +19,7 @@ pub use canvas::CanvasProjection;
 pub use i18n::{install_cjk_fonts, I18nCatalog, Lang, LocalePack};
 pub use session::{resolve_sibling_server_bin, ConnectMode, DebugError, DebugSessionBridge, SessionMeta};
 pub use state::{
-    AlertEventEntry, ClusterViewEntry, EntityKey, EntityViewEntry, LeaseStatusNotice,
-    SandboxSnapshot, SandboxViewState, TacticalGraphicView, ViewBookmark,
+    AlertEventEntry, ChapterMilestone, ClusterViewEntry, EntityKey, EntityViewEntry,
+    ForkRoomNotice, LeaseStatusNotice, ReplayViewStatus, SandboxSnapshot, SandboxViewState,
+    TacticalGraphicView, ViewBookmark,
 };

@@ -20,11 +20,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use our_schema::{ContentHash, EmconLevel, Identifier, OrgId, PostureState, RoEPolicy, SubsystemMask};
+use our_schema::{
+    ContentHash, EffectChannelId, EmconLevel, Identifier, OrgId, PostureState, RoEPolicy,
+    SubsystemMask,
+};
 use our_spatial::{
-    step_kinematics_with_env, BoundingSphereEcef, DemTileKey, EcefPos, EntityId, MotionIntent,
+    canonicalize_f32, step_kinematics_with_env, BoundingSphereEcef, DemTileKey, EcefPos, EntityId,
+    MotionIntent,
 };
 
+use crate::c2_transit::C2CommandClass;
 use crate::components::{
     CommsRuntimeComponent, ControlSlotSet, EffectorSlotSet, EmbarkedInComponent,
     IdentityComponent, IntegrityComponent, KinematicsStateComponent, PostureComponent,
@@ -34,7 +39,7 @@ use crate::control::{QueuedSlotCommand, RemoteControlKind};
 use crate::effects::{EffectAimTarget, QueuedEffectorTrigger};
 use crate::events::{EventSourceKind, FactEvent, FactPayload, SyncTier};
 use crate::pnt::step_mobile_pnt_drift;
-use crate::{KernelError, SimWorld};
+use crate::{KernelError, SimWorld, SpawnParams};
 
 /// Canonical input ordering key `(target_tick, client_seq, source_entity_id)`.
 pub(crate) type InputOrderKey = (u64, u64, EntityId);
@@ -84,6 +89,31 @@ pub enum KernelCommand {
         slot_id: Identifier,
         use_onboard_ai: bool,
     },
+    /// Bind an external front-line `OnboardAI` edge-compute session directly to `(target_entity_id, slot_id)` (`1.4b.0`).
+    AcquireOnboardAiLease {
+        target_entity_id: EntityId,
+        slot_id: Identifier,
+        holder_session_id: u64,
+    },
+    /// Voluntarily unbind an external `OnboardAI` edge-compute session, degrading local autonomy to `ScriptedBot`.
+    ReleaseOnboardAiLease {
+        target_entity_id: EntityId,
+        slot_id: Identifier,
+        lease_token: u64,
+    },
+    /// Refresh an external `OnboardAI` edge-compute session's onboard watchdog (`0` remote C2 delay).
+    OnboardAiHeartbeat {
+        target_entity_id: EntityId,
+        slot_id: Identifier,
+        lease_token: u64,
+    },
+    /// Submit local onboard `MotionIntent` from a bound `OnboardAI` session (`0` remote C2 delay, immune to `LinkState::Lost`).
+    OnboardAiSlotInput {
+        target_entity_id: EntityId,
+        slot_id: Identifier,
+        lease_token: u64,
+        intent: MotionIntent,
+    },
     /// Enable or disable optical/TERCOM visual terrain matching on a platform supporting it.
     SetVisualMatching {
         target_entity_id: EntityId,
@@ -93,9 +123,32 @@ pub enum KernelCommand {
     SetGnssDenialZone {
         zone_id: u64,
         area: BoundingSphereEcef,
+        reason: String,
     },
     /// Remove an active PNT / GNSS denial volume by `zone_id`.
-    ClearGnssDenialZone { zone_id: u64 },
+    ClearGnssDenialZone { zone_id: u64, reason: String },
+    /// Director runtime intervention (`Stage 1`): spawn a new entity with audit `reason`.
+    DirectorSpawnEntity {
+        params: SpawnParams,
+        reason: String,
+    },
+    /// Director runtime intervention (`Stage 1`): despawn an existing entity with audit `reason`.
+    DirectorDespawnEntity {
+        target_entity_id: EntityId,
+        reason: String,
+    },
+    /// Director runtime intervention (`Stage 1`): inject external jamming ratio `[0.0, 1.0]` with audit `reason`.
+    DirectorSetEntityJamming {
+        target_entity_id: EntityId,
+        jamming_ratio: f32,
+        reason: String,
+    },
+    /// Director runtime intervention (`Stage 1`): overwrite subsystem damage mask with audit `reason`.
+    DirectorSetSubsystemDamage {
+        target_entity_id: EntityId,
+        subsystem_flags: SubsystemMask,
+        reason: String,
+    },
     /// Command an entity with `PostureComponent` to transition tactical posture (`Combat/Transit/Stealth/Deploying`).
     SetPosture {
         target_entity_id: EntityId,
@@ -209,6 +262,10 @@ pub enum CommandRejectReason {
     DomainNotAllowedInBay,
     /// Carrier bay has reached its maximum embarked child capacity.
     CarrierBayFull,
+    /// Target entity omits `IntegrityComponent`.
+    NoIntegrityComponent,
+    /// Director intervention carried invalid runtime parameters (e.g. out-of-range jamming or incompatible template spawn params).
+    InvalidDirectorParams,
 }
 
 /// Explicit diagnostic emitted for any Stage 1 command rejected during a tick.
@@ -221,10 +278,11 @@ pub struct RejectedCommand {
 }
 
 /// Deterministic summary emitted by `SimWorld::step_one_tick` at Stage 7.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TickReport {
     pub tick: u64,
     pub state_hash: ContentHash,
+    pub committed_inputs: Vec<KernelInputEnvelope>,
     pub applied_commands: usize,
     pub rejected_commands: Vec<RejectedCommand>,
     pub moved_entities: usize,
@@ -298,26 +356,84 @@ impl SimWorld {
         Ok(())
     }
 
+    /// Execute a Director setup command during the paused `tick == 0` pre-start lobby phase ONLY.
+    ///
+    /// Fails fast with [`KernelError::PrestartSetupForbidden`] whenever `current_tick > 0` or
+    /// `!is_paused` so committed ticks are NEVER mutated outside `Stage 0 -> Stage 1`.
+    pub fn apply_prestart_director_command(
+        &mut self,
+        client_seq: u64,
+        source_entity_id: EntityId,
+        cmd: KernelCommand,
+    ) -> Result<Vec<RejectedCommand>, KernelError> {
+        let current_tick = self.clock.current_tick();
+        let is_paused = self.clock.is_paused();
+        if current_tick != 0 || !is_paused {
+            return Err(KernelError::PrestartSetupForbidden {
+                current_tick,
+                is_paused,
+            });
+        }
+        let mut spatial_dirty = false;
+        let mut applied_commands = 0usize;
+        let mut rejected_commands = Vec::new();
+        let mut pending_events = Vec::new();
+        self.apply_director_stage1_command(
+            client_seq,
+            source_entity_id,
+            cmd,
+            &mut spatial_dirty,
+            &mut applied_commands,
+            &mut rejected_commands,
+            &mut pending_events,
+        )?;
+        if spatial_dirty {
+            self.rebuild_spatial_index()?;
+        }
+        for (tier, src, payload) in pending_events {
+            let ev = self.allocate_fact_event(tier, src, payload);
+            self.buffered_events.push(ev);
+        }
+        Ok(rejected_commands)
+    }
+
     /// Execute one fixed `Δt_fixed` micro-step across all 8 single-writer pipeline stages (`Stage 0..=7`).
     pub fn step_one_tick(&mut self) -> Result<TickReport, KernelError> {
         // Stage 0: Clock advance & input convergence ordered strictly by (tick, client_seq, source_entity_id).
         let (tick, due_inputs) = self.stage_0_clock_and_converge_inputs()?;
+        let committed_inputs: Vec<KernelInputEnvelope> = due_inputs
+            .iter()
+            .map(
+                |(&(target_tick, client_seq, source_entity_id), command)| KernelInputEnvelope {
+                    target_tick,
+                    client_seq,
+                    source_entity_id,
+                    command: command.clone(),
+                },
+            )
+            .collect();
 
-        // Stage 1: Discrete command & motion-intent application.
+        // Stage 1: Discrete command, C2 downlink routing, & director interventions.
         let stage1 = self.stage_1_discrete_commands(tick, due_inputs)?;
         let mut events = Vec::with_capacity(stage1.pending_events.len());
         for (tier, src, payload) in stage1.pending_events {
             events.push(self.allocate_fact_event(tier, src, payload));
         }
 
-        // Stage 2: Physical CommsBearer connectivity, DEM LOS & multi-hop C2 relay topology.
+        // Stage 2: Physical CommsBearer connectivity, DEM LOS, multi-hop relay & in-flight C2 delivery.
         let stage2 = self.evaluate_stage_2_comms(tick)?;
         for (tier, src, payload) in stage2.link_events {
             events.push(self.allocate_fact_event(tier, src, payload));
         }
+        let stage2b = self.deliver_due_in_flight_c2_commands(tick)?;
+        for (tier, src, payload) in stage2b.pending_events {
+            events.push(self.allocate_fact_event(tier, src, payload));
+        }
 
         // Stage 3: ControlSlot automatic fallback, lease/input arbitration & autonomous TaskOrder guidance.
-        let stage3 = self.evaluate_stage_3_control_slots(tick, stage1.queued_slot_commands)?;
+        let mut all_slot_cmds = stage1.queued_slot_commands;
+        all_slot_cmds.extend(stage2b.queued_slot_commands);
+        let stage3 = self.evaluate_stage_3_control_slots(tick, all_slot_cmds)?;
         for (tier, src, payload) in stage3.events {
             events.push(self.allocate_fact_event(tier, src, payload));
         }
@@ -341,11 +457,15 @@ impl SimWorld {
             events.push(self.allocate_fact_event(tier, src, payload));
         }
 
-        // Stage 6: Multi-channel effects, TrajectorySpec flights, ActiveEffectVolume AOE & Layer 1a rules.
-        let stage6 = self.evaluate_stage_6_effects_and_rules(tick, stage1.queued_effect_triggers)?;
+        // Stage 6: Multi-channel effects, TrajectorySpec flights, ActiveEffectVolume AOE & Layer 1a rules,
+        // plus Stage 6b delayed C2 uplink telemetry delivery/snapshot.
+        let mut all_effect_triggers = stage1.queued_effect_triggers;
+        all_effect_triggers.extend(stage2b.queued_effect_triggers);
+        let stage6 = self.evaluate_stage_6_effects_and_rules(tick, all_effect_triggers)?;
         for (tier, src, payload) in stage6.events {
             events.push(self.allocate_fact_event(tier, src, payload));
         }
+        self.step_stage_6b_c2_uplink_telemetry(tick)?;
 
         let mut missing_dem_tiles = stage2.missing_dem_tiles;
         missing_dem_tiles.extend(stage4.missing_dem_tiles);
@@ -363,13 +483,16 @@ impl SimWorld {
         let state_hash = self.stage_7_finalize_hash()?;
 
         let mut rejected_commands = stage1.rejected_commands;
+        rejected_commands.extend(stage2b.rejected_commands);
         rejected_commands.extend(stage3.rejected_commands);
         rejected_commands.extend(stage6.rejected_commands);
 
         Ok(TickReport {
             tick,
             state_hash,
+            committed_inputs,
             applied_commands: stage1.applied_commands
+                + stage2b.applied_commands
                 + stage3.applied_commands
                 + stage6.applied_commands,
             rejected_commands,
@@ -419,228 +542,23 @@ impl SimWorld {
         let mut pending_events = Vec::new();
         let mut queued_slot_commands = Vec::new();
         let mut queued_effect_triggers = Vec::new();
+        let mut spatial_dirty = false;
 
         for ((_target_tick, client_seq, source_entity_id), cmd) in due_inputs {
             match cmd {
-                KernelCommand::SetMotionIntent {
-                    target_entity_id,
-                    intent,
-                } => {
-                    let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
-                        push_command_rejection(
-                            client_seq,
-                            source_entity_id,
-                            target_entity_id,
-                            CommandRejectReason::EntityNotFound,
-                            &mut rejected_commands,
-                            &mut pending_events,
-                        );
-                        continue;
-                    };
-
-                    if self.ecs.get::<&EmbarkedInComponent>(handle).is_ok() {
-                        push_command_rejection(
-                            client_seq,
-                            source_entity_id,
-                            target_entity_id,
-                            CommandRejectReason::EntityEmbarked,
-                            &mut rejected_commands,
-                            &mut pending_events,
-                        );
-                        continue;
-                    }
-
-                    // Guard against bypassing an active remote `ControlSlot` lease (`Audit 1.2c.2`):
-                    let locked_by_remote = self
-                        .ecs
-                        .get::<&ControlSlotSet>(handle)
-                        .is_ok_and(|s| {
-                            s.slots
-                                .values()
-                                .any(|slot| slot.drives_kinematics && slot.active_lease.is_some())
-                        });
-                    if locked_by_remote {
-                        push_command_rejection(
-                            client_seq,
-                            source_entity_id,
-                            target_entity_id,
-                            CommandRejectReason::SlotAlreadyLocked,
-                            &mut rejected_commands,
-                            &mut pending_events,
-                        );
-                        continue;
-                    }
-
-                    match self.ecs.get::<&mut KinematicsStateComponent>(handle) {
-                        Ok(mut kin) => {
-                            kin.intent = intent;
-                            applied_commands += 1;
-                            pending_events.push((
-                                SyncTier::Unit,
-                                EventSourceKind::Player,
-                                FactPayload::MotionIntentApplied {
-                                    source_entity_id,
-                                    target_entity_id,
-                                    client_seq,
-                                },
-                            ));
-                        }
-                        Err(_) => {
-                            push_command_rejection(
-                                client_seq,
-                                source_entity_id,
-                                target_entity_id,
-                                CommandRejectReason::NotKinematic,
-                                &mut rejected_commands,
-                                &mut pending_events,
-                            );
-                        }
-                    }
-                }
-                KernelCommand::SetEmconLevel {
-                    target_entity_id,
-                    emcon_level,
-                } => {
-                    let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
-                        push_command_rejection(
-                            client_seq,
-                            source_entity_id,
-                            target_entity_id,
-                            CommandRejectReason::EntityNotFound,
-                            &mut rejected_commands,
-                            &mut pending_events,
-                        );
-                        continue;
-                    };
-
-                    match self.ecs.get::<&mut CommsRuntimeComponent>(handle) {
-                        Ok(mut comms) => {
-                            comms.emcon_level = emcon_level;
-                            applied_commands += 1;
-                            pending_events.push((
-                                SyncTier::Tactical,
-                                EventSourceKind::Player,
-                                FactPayload::EmconLevelSet {
-                                    source_entity_id,
-                                    target_entity_id,
-                                    client_seq,
-                                    emcon_level,
-                                },
-                            ));
-                        }
-                        Err(_) => {
-                            push_command_rejection(
-                                client_seq,
-                                source_entity_id,
-                                target_entity_id,
-                                CommandRejectReason::NoCommsComponent,
-                                &mut rejected_commands,
-                                &mut pending_events,
-                            );
-                        }
-                    }
-                }
-                KernelCommand::SetVisualMatching {
-                    target_entity_id,
-                    enabled,
-                } => {
-                    let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
-                        push_command_rejection(
-                            client_seq,
-                            source_entity_id,
-                            target_entity_id,
-                            CommandRejectReason::EntityNotFound,
-                            &mut rejected_commands,
-                            &mut pending_events,
-                        );
-                        continue;
-                    };
-
-                    match self.ecs.get::<&mut CommsRuntimeComponent>(handle) {
-                        Ok(mut comms) => {
-                            if enabled && !comms.spec.has_visual_terrain_matching() {
-                                push_command_rejection(
-                                    client_seq,
-                                    source_entity_id,
-                                    target_entity_id,
-                                    CommandRejectReason::VisualMatchingNotSupported,
-                                    &mut rejected_commands,
-                                    &mut pending_events,
-                                );
-                                continue;
-                            }
-                            comms.visual_matching_active = enabled;
-                            applied_commands += 1;
-                            pending_events.push((
-                                SyncTier::Tactical,
-                                EventSourceKind::Player,
-                                FactPayload::VisualMatchingChanged {
-                                    entity_id: target_entity_id,
-                                    enabled,
-                                },
-                            ));
-                        }
-                        Err(_) => {
-                            push_command_rejection(
-                                client_seq,
-                                source_entity_id,
-                                target_entity_id,
-                                CommandRejectReason::NoCommsComponent,
-                                &mut rejected_commands,
-                                &mut pending_events,
-                            );
-                        }
-                    }
-                }
-                KernelCommand::SetGnssDenialZone { zone_id, area } => {
-                    self.gnss_denial_zones.insert(zone_id, area);
-                    applied_commands += 1;
-                    pending_events.push((
-                        SyncTier::Operational,
-                        EventSourceKind::Director,
-                        FactPayload::GnssDenialZoneUpdated {
-                            zone_id,
-                            active: true,
-                        },
-                    ));
-                }
-                KernelCommand::ClearGnssDenialZone { zone_id } => {
-                    if self.gnss_denial_zones.remove(&zone_id).is_some() {
-                        applied_commands += 1;
-                        pending_events.push((
-                            SyncTier::Operational,
-                            EventSourceKind::Director,
-                            FactPayload::GnssDenialZoneUpdated {
-                                zone_id,
-                                active: false,
-                            },
-                        ));
-                    } else {
-                        push_command_rejection(
-                            client_seq,
-                            source_entity_id,
-                            0,
-                            CommandRejectReason::GnssZoneNotFound,
-                            &mut rejected_commands,
-                            &mut pending_events,
-                        );
-                    }
-                }
-                KernelCommand::AcquireControlLease {
-                    target_entity_id,
-                    slot_id,
-                    holder_session_id,
-                    kind,
-                } => {
-                    queued_slot_commands.push((
-                        (client_seq, source_entity_id),
-                        QueuedSlotCommand::AcquireLease {
-                            target_entity_id,
-                            slot_id,
-                            holder_session_id,
-                            kind,
-                        },
-                    ));
+                cmd @ KernelCommand::SetMotionIntent { .. } => {
+                    // Direct unslotted onboard/kernel kinematic actuation (never exposed on remote C2 wire).
+                    self.execute_routable_command(
+                        tick,
+                        client_seq,
+                        source_entity_id,
+                        cmd,
+                        &mut applied_commands,
+                        &mut rejected_commands,
+                        &mut pending_events,
+                        &mut queued_slot_commands,
+                        &mut queued_effect_triggers,
+                    )?;
                 }
                 KernelCommand::ReleaseControlLease {
                     target_entity_id,
@@ -656,21 +574,49 @@ impl SimWorld {
                         },
                     ));
                 }
-                KernelCommand::LeaseHeartbeat {
+                KernelCommand::AcquireOnboardAiLease {
+                    target_entity_id,
+                    slot_id,
+                    holder_session_id,
+                } => {
+                    queued_slot_commands.push((
+                        (client_seq, source_entity_id),
+                        QueuedSlotCommand::AcquireOnboardAi {
+                            target_entity_id,
+                            slot_id,
+                            holder_session_id,
+                        },
+                    ));
+                }
+                KernelCommand::ReleaseOnboardAiLease {
                     target_entity_id,
                     slot_id,
                     lease_token,
                 } => {
                     queued_slot_commands.push((
                         (client_seq, source_entity_id),
-                        QueuedSlotCommand::Heartbeat {
+                        QueuedSlotCommand::ReleaseOnboardAi {
                             target_entity_id,
                             slot_id,
                             lease_token,
                         },
                     ));
                 }
-                KernelCommand::ControlSlotInput {
+                KernelCommand::OnboardAiHeartbeat {
+                    target_entity_id,
+                    slot_id,
+                    lease_token,
+                } => {
+                    queued_slot_commands.push((
+                        (client_seq, source_entity_id),
+                        QueuedSlotCommand::OnboardAiHeartbeat {
+                            target_entity_id,
+                            slot_id,
+                            lease_token,
+                        },
+                    ));
+                }
+                KernelCommand::OnboardAiSlotInput {
                     target_entity_id,
                     slot_id,
                     lease_token,
@@ -678,7 +624,7 @@ impl SimWorld {
                 } => {
                     queued_slot_commands.push((
                         (client_seq, source_entity_id),
-                        QueuedSlotCommand::ControlInput {
+                        QueuedSlotCommand::OnboardAiControlInput {
                             target_entity_id,
                             slot_id,
                             lease_token,
@@ -686,109 +632,21 @@ impl SimWorld {
                         },
                     ));
                 }
-                KernelCommand::SetLocalControlMode {
-                    target_entity_id,
-                    slot_id,
-                    use_onboard_ai,
-                } => {
-                    queued_slot_commands.push((
-                        (client_seq, source_entity_id),
-                        QueuedSlotCommand::SetLocalMode {
-                            target_entity_id,
-                            slot_id,
-                            use_onboard_ai,
-                        },
-                    ));
-                }
-                KernelCommand::SetPosture {
-                    target_entity_id,
-                    posture,
-                } => {
-                    let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
-                        push_command_rejection(
-                            client_seq,
-                            source_entity_id,
-                            target_entity_id,
-                            CommandRejectReason::EntityNotFound,
-                            &mut rejected_commands,
-                            &mut pending_events,
-                        );
-                        continue;
-                    };
-                    if self.ecs.get::<&EmbarkedInComponent>(handle).is_ok() {
-                        push_command_rejection(
-                            client_seq,
-                            source_entity_id,
-                            target_entity_id,
-                            CommandRejectReason::EntityEmbarked,
-                            &mut rejected_commands,
-                            &mut pending_events,
-                        );
-                        continue;
-                    }
-                    let Ok((identity, post_comp)) = self
-                        .ecs
-                        .query_one_mut::<(&IdentityComponent, &mut PostureComponent)>(handle)
-                    else {
-                        push_command_rejection(
-                            client_seq,
-                            source_entity_id,
-                            target_entity_id,
-                            CommandRejectReason::NoPostureComponent,
-                            &mut rejected_commands,
-                            &mut pending_events,
-                        );
-                        continue;
-                    };
-                    let previous = post_comp.posture;
-                    let deploy_remaining_ticks = if posture == PostureState::Deploying {
-                        self.catalog
-                            .get_template_by_hash(&identity.template_hash)
-                            .and_then(|t| t.components().posture())
-                            .map_or(0, |p| p.deploy_transition_ticks())
-                    } else {
-                        0
-                    };
-                    post_comp.posture = posture;
-                    post_comp.deploy_remaining_ticks = deploy_remaining_ticks;
-                    applied_commands += 1;
-                    pending_events.push((
-                        SyncTier::Tactical,
-                        EventSourceKind::Player,
-                        FactPayload::PostureChanged {
-                            entity_id: target_entity_id,
-                            previous,
-                            current: posture,
-                            deploy_remaining_ticks,
-                        },
-                    ));
-                }
-                KernelCommand::TriggerEffector {
-                    target_entity_id,
-                    slot_id,
-                    aim,
-                } => {
-                    queued_effect_triggers.push((
-                        (client_seq, source_entity_id),
-                        QueuedEffectorTrigger {
-                            shooter_entity_id: target_entity_id,
-                            slot_id,
-                            aim,
-                        },
-                    ));
-                }
-                KernelCommand::SetTdlMemberships {
-                    target_entity_id,
-                    tdl_nets,
-                } => {
-                    self.apply_set_tdl_memberships(
-                        (client_seq, source_entity_id),
-                        target_entity_id,
-                        tdl_nets,
+                cmd @ (KernelCommand::SetGnssDenialZone { .. }
+                | KernelCommand::ClearGnssDenialZone { .. }
+                | KernelCommand::DirectorSpawnEntity { .. }
+                | KernelCommand::DirectorDespawnEntity { .. }
+                | KernelCommand::DirectorSetEntityJamming { .. }
+                | KernelCommand::DirectorSetSubsystemDamage { .. }) => {
+                    self.apply_director_stage1_command(
+                        client_seq,
+                        source_entity_id,
+                        cmd,
+                        &mut spatial_dirty,
                         &mut applied_commands,
                         &mut rejected_commands,
                         &mut pending_events,
-                    );
+                    )?;
                 }
                 KernelCommand::MissionTask {
                     entity_ids,
@@ -802,6 +660,7 @@ impl SimWorld {
                     designated_track_or_entity_id,
                 } => {
                     self.apply_mission_task(
+                        tick,
                         client_seq,
                         source_entity_id,
                         entity_ids,
@@ -818,39 +677,212 @@ impl SimWorld {
                         &mut pending_events,
                     )?;
                 }
-                KernelCommand::DesignateTarget {
-                    sensor_entity_id,
-                    target_track_id,
-                    shooter_entity_ids,
-                } => {
-                    self.apply_designate_target(
-                        client_seq,
-                        source_entity_id,
-                        sensor_entity_id,
-                        target_track_id,
-                        shooter_entity_ids,
-                        &mut applied_commands,
-                        &mut rejected_commands,
-                        &mut pending_events,
-                    )?;
+                other => {
+                    if let Some((target_eid, class)) = Self::routable_command_target(&other) {
+                        // Local avionics-bus execution (`REQUIREMENTS.md §5.1`): when `source_entity_id`
+                        // holds an active `onboard_ai_lease` on `target_eid` AND `active_mode == OnboardAI`,
+                        // local platform commands execute directly with zero remote C2 radio delay/block.
+                        let is_local_onboard_bus = matches!(
+                            other,
+                            KernelCommand::SetPosture { .. }
+                                | KernelCommand::SetEmconLevel { .. }
+                                | KernelCommand::SetVisualMatching { .. }
+                                | KernelCommand::TriggerEffector { .. }
+                        ) && self
+                            .has_active_onboard_ai_session(target_eid, source_entity_id);
+                        if is_local_onboard_bus {
+                            self.execute_routable_command(
+                                tick,
+                                client_seq,
+                                source_entity_id,
+                                other,
+                                &mut applied_commands,
+                                &mut rejected_commands,
+                                &mut pending_events,
+                                &mut queued_slot_commands,
+                                &mut queued_effect_triggers,
+                            )?;
+                            continue;
+                        }
+
+                        let is_stage3_slot_cmd = matches!(
+                            other,
+                            KernelCommand::AcquireControlLease { .. }
+                                | KernelCommand::LeaseHeartbeat { .. }
+                                | KernelCommand::ControlSlotInput { .. }
+                        );
+                        match self.evaluate_c2_downlink(target_eid, class) {
+                            Ok((0, _)) => {
+                                self.execute_routable_command(
+                                    tick,
+                                    client_seq,
+                                    source_entity_id,
+                                    other,
+                                    &mut applied_commands,
+                                    &mut rejected_commands,
+                                    &mut pending_events,
+                                    &mut queued_slot_commands,
+                                    &mut queued_effect_triggers,
+                                )?;
+                            }
+                            Ok((delay_ticks, one_way_ms)) => {
+                                self.enqueue_in_flight_c2_command(
+                                    tick,
+                                    delay_ticks,
+                                    one_way_ms,
+                                    client_seq,
+                                    source_entity_id,
+                                    target_eid,
+                                    other,
+                                    &mut pending_events,
+                                )?;
+                            }
+                            // For Stage 3 ControlSlot lease/input commands (`AcquireControlLease`,
+                            // `LeaseHeartbeat`, `ControlSlotInput`), defer `link_alive` failure
+                            // arbitration to `Stage 3` (which runs AFTER `Stage 2` evaluates any
+                            // same-tick `SetEmconLevel` / relay restoration or jamming changes).
+                            Err(_) if is_stage3_slot_cmd => {
+                                self.execute_routable_command(
+                                    tick,
+                                    client_seq,
+                                    source_entity_id,
+                                    other,
+                                    &mut applied_commands,
+                                    &mut rejected_commands,
+                                    &mut pending_events,
+                                    &mut queued_slot_commands,
+                                    &mut queued_effect_triggers,
+                                )?;
+                            }
+                            Err(reason) => {
+                                push_command_rejection(
+                                    client_seq,
+                                    source_entity_id,
+                                    target_eid,
+                                    reason,
+                                    &mut rejected_commands,
+                                    &mut pending_events,
+                                );
+                            }
+                        }
+                    }
                 }
-                KernelCommand::EmbarkControl {
-                    carrier_entity_id,
-                    child_entity_id,
-                    launch,
-                } => {
-                    self.apply_embark_control(
-                        tick,
-                        carrier_entity_id,
-                        child_entity_id,
-                        launch,
-                        client_seq,
-                        source_entity_id,
-                        &mut applied_commands,
-                        &mut rejected_commands,
-                        &mut pending_events,
-                    )?;
-                }
+            }
+        }
+
+        // Synchronize SpatialIndex3d immediately when Stage 1 spawned/despawned entities so Stage 2
+        // C2 multi-hop relay evaluation observes the exact post-Stage-1 entity set on this tick.
+        if spatial_dirty {
+            self.rebuild_spatial_index()?;
+        }
+
+        Ok(Stage1Outcome {
+            applied_commands,
+            rejected_commands,
+            pending_events,
+            queued_slot_commands,
+            queued_effect_triggers,
+        })
+    }
+
+    /// Deliver due `in_flight_c2_commands` immediately after `Stage 2` physical link evaluation,
+    /// verifying that the downlink stayed reachable during transit (`CommandDeliveryFailed` if lost).
+    fn deliver_due_in_flight_c2_commands(&mut self, tick: u64) -> Result<Stage1Outcome, KernelError> {
+        let mut applied_commands = 0usize;
+        let mut rejected_commands = Vec::new();
+        let mut pending_events = Vec::new();
+        let mut queued_slot_commands = Vec::new();
+        let mut queued_effect_triggers = Vec::new();
+
+        let due = match tick.checked_add(1) {
+            Some(next_tick) => {
+                let remaining = self.in_flight_c2_commands.split_off(&(next_tick, 0));
+                std::mem::replace(&mut self.in_flight_c2_commands, remaining)
+            }
+            None => std::mem::take(&mut self.in_flight_c2_commands),
+        };
+
+        for (_key, entry) in due {
+            if !self.ordered_entities.contains_key(&entry.target_entity_id) {
+                rejected_commands.push(RejectedCommand {
+                    client_seq: entry.client_seq,
+                    source_entity_id: entry.source_entity_id,
+                    target_entity_id: entry.target_entity_id,
+                    reason: CommandRejectReason::EntityNotFound,
+                });
+                pending_events.push((
+                    SyncTier::Tactical,
+                    EventSourceKind::Rule,
+                    FactPayload::CommandDeliveryFailed {
+                        source_entity_id: entry.source_entity_id,
+                        target_entity_id: entry.target_entity_id,
+                        client_seq: entry.client_seq,
+                        reason: CommandRejectReason::EntityNotFound,
+                    },
+                ));
+                continue;
+            }
+            let class = Self::routable_command_target(&entry.command)
+                .map(|(_, c)| c)
+                .unwrap_or(C2CommandClass::TacticalDownlink);
+            if let Err(reason) = self.evaluate_c2_downlink(entry.target_entity_id, class) {
+                rejected_commands.push(RejectedCommand {
+                    client_seq: entry.client_seq,
+                    source_entity_id: entry.source_entity_id,
+                    target_entity_id: entry.target_entity_id,
+                    reason,
+                });
+                pending_events.push((
+                    SyncTier::Tactical,
+                    EventSourceKind::Rule,
+                    FactPayload::CommandDeliveryFailed {
+                        source_entity_id: entry.source_entity_id,
+                        target_entity_id: entry.target_entity_id,
+                        client_seq: entry.client_seq,
+                        reason,
+                    },
+                ));
+                continue;
+            }
+
+            if let KernelCommand::MissionTask {
+                verb,
+                target_posture,
+                waypoints_ecef,
+                zone_radius_m,
+                target_speed_mps,
+                roe_policy,
+                designated_track_or_entity_id,
+                ..
+            } = entry.command
+            {
+                self.execute_single_mission_task(
+                    entry.target_entity_id,
+                    verb,
+                    target_posture,
+                    &waypoints_ecef,
+                    zone_radius_m,
+                    target_speed_mps,
+                    roe_policy,
+                    designated_track_or_entity_id,
+                    entry.client_seq,
+                    entry.source_entity_id,
+                    &mut applied_commands,
+                    &mut rejected_commands,
+                    &mut pending_events,
+                )?;
+            } else {
+                self.execute_routable_command(
+                    tick,
+                    entry.client_seq,
+                    entry.source_entity_id,
+                    entry.command,
+                    &mut applied_commands,
+                    &mut rejected_commands,
+                    &mut pending_events,
+                    &mut queued_slot_commands,
+                    &mut queued_effect_triggers,
+                )?;
             }
         }
 
@@ -861,6 +893,683 @@ impl SimWorld {
             queued_slot_commands,
             queued_effect_triggers,
         })
+    }
+
+    #[inline]
+    fn routable_command_target(cmd: &KernelCommand) -> Option<(EntityId, C2CommandClass)> {
+        match cmd {
+            KernelCommand::SetVisualMatching { target_entity_id, .. }
+            | KernelCommand::SetLocalControlMode { target_entity_id, .. }
+            | KernelCommand::SetPosture { target_entity_id, .. }
+            | KernelCommand::TriggerEffector { target_entity_id, .. }
+            | KernelCommand::SetTdlMemberships { target_entity_id, .. } => {
+                Some((*target_entity_id, C2CommandClass::TacticalDownlink))
+            }
+            KernelCommand::SetEmconLevel { target_entity_id, .. } => {
+                Some((*target_entity_id, C2CommandClass::EmconGuard))
+            }
+            KernelCommand::AcquireControlLease { target_entity_id, .. }
+            | KernelCommand::LeaseHeartbeat { target_entity_id, .. }
+            | KernelCommand::ControlSlotInput { target_entity_id, .. } => {
+                Some((*target_entity_id, C2CommandClass::InteractiveTwoWay))
+            }
+            KernelCommand::DesignateTarget { sensor_entity_id, .. } => {
+                Some((*sensor_entity_id, C2CommandClass::InteractiveTwoWay))
+            }
+            KernelCommand::EmbarkControl { carrier_entity_id, .. } => {
+                Some((*carrier_entity_id, C2CommandClass::TacticalDownlink))
+            }
+            KernelCommand::SetMotionIntent { .. }
+            | KernelCommand::ReleaseControlLease { .. }
+            | KernelCommand::AcquireOnboardAiLease { .. }
+            | KernelCommand::ReleaseOnboardAiLease { .. }
+            | KernelCommand::OnboardAiHeartbeat { .. }
+            | KernelCommand::OnboardAiSlotInput { .. }
+            | KernelCommand::SetGnssDenialZone { .. }
+            | KernelCommand::ClearGnssDenialZone { .. }
+            | KernelCommand::DirectorSpawnEntity { .. }
+            | KernelCommand::DirectorDespawnEntity { .. }
+            | KernelCommand::DirectorSetEntityJamming { .. }
+            | KernelCommand::DirectorSetSubsystemDamage { .. }
+            | KernelCommand::MissionTask { .. } => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_routable_command(
+        &mut self,
+        tick: u64,
+        client_seq: u64,
+        source_entity_id: EntityId,
+        cmd: KernelCommand,
+        applied_commands: &mut usize,
+        rejected_commands: &mut Vec<RejectedCommand>,
+        pending_events: &mut Vec<(SyncTier, EventSourceKind, FactPayload)>,
+        queued_slot_commands: &mut Vec<((u64, EntityId), QueuedSlotCommand)>,
+        queued_effect_triggers: &mut Vec<((u64, EntityId), QueuedEffectorTrigger)>,
+    ) -> Result<(), KernelError> {
+        match cmd {
+            KernelCommand::SetMotionIntent {
+                target_entity_id,
+                intent,
+            } => {
+                let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        CommandRejectReason::EntityNotFound,
+                        rejected_commands,
+                        pending_events,
+                    );
+                    return Ok(());
+                };
+
+                if self.ecs.get::<&EmbarkedInComponent>(handle).is_ok() {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        CommandRejectReason::EntityEmbarked,
+                        rejected_commands,
+                        pending_events,
+                    );
+                    return Ok(());
+                }
+
+                // Guard against bypassing an active remote `ControlSlot` lease (`Audit 1.2c.2`):
+                let locked_by_remote = self.ecs.get::<&ControlSlotSet>(handle).is_ok_and(|s| {
+                    s.slots
+                        .values()
+                        .any(|slot| slot.drives_kinematics && slot.active_lease.is_some())
+                });
+                if locked_by_remote {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        CommandRejectReason::SlotAlreadyLocked,
+                        rejected_commands,
+                        pending_events,
+                    );
+                    return Ok(());
+                }
+
+                match self.ecs.get::<&mut KinematicsStateComponent>(handle) {
+                    Ok(mut kin) => {
+                        kin.intent = intent;
+                        *applied_commands += 1;
+                        pending_events.push((
+                            SyncTier::Unit,
+                            EventSourceKind::Player,
+                            FactPayload::MotionIntentApplied {
+                                source_entity_id,
+                                target_entity_id,
+                                client_seq,
+                            },
+                        ));
+                    }
+                    Err(_) => {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::NotKinematic,
+                            rejected_commands,
+                            pending_events,
+                        );
+                    }
+                }
+            }
+            KernelCommand::SetEmconLevel {
+                target_entity_id,
+                emcon_level,
+            } => {
+                let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        CommandRejectReason::EntityNotFound,
+                        rejected_commands,
+                        pending_events,
+                    );
+                    return Ok(());
+                };
+
+                match self.ecs.get::<&mut CommsRuntimeComponent>(handle) {
+                    Ok(mut comms) => {
+                        comms.emcon_level = emcon_level;
+                        *applied_commands += 1;
+                        pending_events.push((
+                            SyncTier::Tactical,
+                            EventSourceKind::Player,
+                            FactPayload::EmconLevelSet {
+                                source_entity_id,
+                                target_entity_id,
+                                client_seq,
+                                emcon_level,
+                            },
+                        ));
+                    }
+                    Err(_) => {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::NoCommsComponent,
+                            rejected_commands,
+                            pending_events,
+                        );
+                    }
+                }
+            }
+            KernelCommand::SetVisualMatching {
+                target_entity_id,
+                enabled,
+            } => {
+                let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        CommandRejectReason::EntityNotFound,
+                        rejected_commands,
+                        pending_events,
+                    );
+                    return Ok(());
+                };
+
+                match self.ecs.get::<&mut CommsRuntimeComponent>(handle) {
+                    Ok(mut comms) => {
+                        if enabled && !comms.spec.has_visual_terrain_matching() {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::VisualMatchingNotSupported,
+                                rejected_commands,
+                                pending_events,
+                            );
+                            return Ok(());
+                        }
+                        comms.visual_matching_active = enabled;
+                        *applied_commands += 1;
+                        pending_events.push((
+                            SyncTier::Tactical,
+                            EventSourceKind::Player,
+                            FactPayload::VisualMatchingChanged {
+                                entity_id: target_entity_id,
+                                enabled,
+                            },
+                        ));
+                    }
+                    Err(_) => {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::NoCommsComponent,
+                            rejected_commands,
+                            pending_events,
+                        );
+                    }
+                }
+            }
+            KernelCommand::AcquireControlLease {
+                target_entity_id,
+                slot_id,
+                holder_session_id,
+                kind,
+            } => {
+                queued_slot_commands.push((
+                    (client_seq, source_entity_id),
+                    QueuedSlotCommand::AcquireLease {
+                        target_entity_id,
+                        slot_id,
+                        holder_session_id,
+                        kind,
+                    },
+                ));
+            }
+            KernelCommand::LeaseHeartbeat {
+                target_entity_id,
+                slot_id,
+                lease_token,
+            } => {
+                queued_slot_commands.push((
+                    (client_seq, source_entity_id),
+                    QueuedSlotCommand::Heartbeat {
+                        target_entity_id,
+                        slot_id,
+                        lease_token,
+                    },
+                ));
+            }
+            KernelCommand::ControlSlotInput {
+                target_entity_id,
+                slot_id,
+                lease_token,
+                intent,
+            } => {
+                queued_slot_commands.push((
+                    (client_seq, source_entity_id),
+                    QueuedSlotCommand::ControlInput {
+                        target_entity_id,
+                        slot_id,
+                        lease_token,
+                        intent,
+                    },
+                ));
+            }
+            KernelCommand::SetLocalControlMode {
+                target_entity_id,
+                slot_id,
+                use_onboard_ai,
+            } => {
+                queued_slot_commands.push((
+                    (client_seq, source_entity_id),
+                    QueuedSlotCommand::SetLocalMode {
+                        target_entity_id,
+                        slot_id,
+                        use_onboard_ai,
+                    },
+                ));
+            }
+            KernelCommand::SetPosture {
+                target_entity_id,
+                posture,
+            } => {
+                let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        CommandRejectReason::EntityNotFound,
+                        rejected_commands,
+                        pending_events,
+                    );
+                    return Ok(());
+                };
+                if self.ecs.get::<&EmbarkedInComponent>(handle).is_ok() {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        CommandRejectReason::EntityEmbarked,
+                        rejected_commands,
+                        pending_events,
+                    );
+                    return Ok(());
+                }
+                let Ok((identity, post_comp)) = self
+                    .ecs
+                    .query_one_mut::<(&IdentityComponent, &mut PostureComponent)>(handle)
+                else {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        CommandRejectReason::NoPostureComponent,
+                        rejected_commands,
+                        pending_events,
+                    );
+                    return Ok(());
+                };
+                let previous = post_comp.posture;
+                let deploy_remaining_ticks = if posture == PostureState::Deploying {
+                    self.catalog
+                        .get_template_by_hash(&identity.template_hash)
+                        .and_then(|t| t.components().posture())
+                        .map_or(0, |p| p.deploy_transition_ticks())
+                } else {
+                    0
+                };
+                post_comp.posture = posture;
+                post_comp.deploy_remaining_ticks = deploy_remaining_ticks;
+                *applied_commands += 1;
+                pending_events.push((
+                    SyncTier::Tactical,
+                    EventSourceKind::Player,
+                    FactPayload::PostureChanged {
+                        entity_id: target_entity_id,
+                        previous,
+                        current: posture,
+                        deploy_remaining_ticks,
+                    },
+                ));
+            }
+            KernelCommand::TriggerEffector {
+                target_entity_id,
+                slot_id,
+                aim,
+            } => {
+                queued_effect_triggers.push((
+                    (client_seq, source_entity_id),
+                    QueuedEffectorTrigger {
+                        shooter_entity_id: target_entity_id,
+                        slot_id,
+                        aim,
+                    },
+                ));
+            }
+            KernelCommand::SetTdlMemberships {
+                target_entity_id,
+                tdl_nets,
+            } => {
+                self.apply_set_tdl_memberships(
+                    (client_seq, source_entity_id),
+                    target_entity_id,
+                    tdl_nets,
+                    applied_commands,
+                    rejected_commands,
+                    pending_events,
+                );
+            }
+            KernelCommand::DesignateTarget {
+                sensor_entity_id,
+                target_track_id,
+                shooter_entity_ids,
+            } => {
+                self.apply_designate_target(
+                    client_seq,
+                    source_entity_id,
+                    sensor_entity_id,
+                    target_track_id,
+                    shooter_entity_ids,
+                    applied_commands,
+                    rejected_commands,
+                    pending_events,
+                )?;
+            }
+            KernelCommand::EmbarkControl {
+                carrier_entity_id,
+                child_entity_id,
+                launch,
+            } => {
+                self.apply_embark_control(
+                    tick,
+                    carrier_entity_id,
+                    child_entity_id,
+                    launch,
+                    client_seq,
+                    source_entity_id,
+                    applied_commands,
+                    rejected_commands,
+                    pending_events,
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_director_stage1_command(
+        &mut self,
+        client_seq: u64,
+        source_entity_id: EntityId,
+        cmd: KernelCommand,
+        spatial_dirty: &mut bool,
+        applied_commands: &mut usize,
+        rejected_commands: &mut Vec<RejectedCommand>,
+        pending_events: &mut Vec<(SyncTier, EventSourceKind, FactPayload)>,
+    ) -> Result<(), KernelError> {
+        match cmd {
+            KernelCommand::SetGnssDenialZone {
+                zone_id,
+                area,
+                reason,
+            } => {
+                self.gnss_denial_zones.insert(zone_id, area);
+                *applied_commands += 1;
+                pending_events.push((
+                    SyncTier::Operational,
+                    EventSourceKind::Director,
+                    FactPayload::GnssDenialZoneUpdated {
+                        zone_id,
+                        active: true,
+                    },
+                ));
+                pending_events.push((
+                    SyncTier::Operational,
+                    EventSourceKind::Director,
+                    FactPayload::DirectorAudit {
+                        intervention_kind: "set_gnss_denial_zone".to_owned(),
+                        target_entity_id: None,
+                        zone_id: Some(zone_id),
+                        reason,
+                    },
+                ));
+            }
+            KernelCommand::ClearGnssDenialZone { zone_id, reason } => {
+                if self.gnss_denial_zones.remove(&zone_id).is_some() {
+                    *applied_commands += 1;
+                    pending_events.push((
+                        SyncTier::Operational,
+                        EventSourceKind::Director,
+                        FactPayload::GnssDenialZoneUpdated {
+                            zone_id,
+                            active: false,
+                        },
+                    ));
+                    pending_events.push((
+                        SyncTier::Operational,
+                        EventSourceKind::Director,
+                        FactPayload::DirectorAudit {
+                            intervention_kind: "clear_gnss_denial_zone".to_owned(),
+                            target_entity_id: None,
+                            zone_id: Some(zone_id),
+                            reason,
+                        },
+                    ));
+                } else {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        0,
+                        CommandRejectReason::GnssZoneNotFound,
+                        rejected_commands,
+                        pending_events,
+                    );
+                }
+            }
+            KernelCommand::DirectorSpawnEntity { params, reason } => {
+                match self.spawn_entity_without_event(&params) {
+                    Ok(entity_id) => {
+                        *spatial_dirty = true;
+                        *applied_commands += 1;
+                        pending_events.push((
+                            SyncTier::Tactical,
+                            EventSourceKind::Director,
+                            FactPayload::EntitySpawned {
+                                entity_id,
+                                template_hash: params.template_hash,
+                                faction_id: params.faction_id,
+                            },
+                        ));
+                        pending_events.push((
+                            SyncTier::Operational,
+                            EventSourceKind::Director,
+                            FactPayload::DirectorAudit {
+                                intervention_kind: "spawn_entity".to_owned(),
+                                target_entity_id: Some(entity_id),
+                                zone_id: None,
+                                reason,
+                            },
+                        ));
+                    }
+                    Err(KernelError::EntityIdExhausted) => {
+                        return Err(KernelError::EntityIdExhausted);
+                    }
+                    Err(_) => {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            0,
+                            CommandRejectReason::InvalidDirectorParams,
+                            rejected_commands,
+                            pending_events,
+                        );
+                    }
+                }
+            }
+            KernelCommand::DirectorDespawnEntity {
+                target_entity_id,
+                reason,
+            } => match self.despawn_entity_inner(target_entity_id, pending_events) {
+                Ok(faction_id) => {
+                    *spatial_dirty = true;
+                    *applied_commands += 1;
+                    pending_events.push((
+                        SyncTier::Tactical,
+                        EventSourceKind::Director,
+                        FactPayload::EntityDespawned {
+                            entity_id: target_entity_id,
+                            faction_id,
+                        },
+                    ));
+                    pending_events.push((
+                        SyncTier::Operational,
+                        EventSourceKind::Director,
+                        FactPayload::DirectorAudit {
+                            intervention_kind: "despawn_entity".to_owned(),
+                            target_entity_id: Some(target_entity_id),
+                            zone_id: None,
+                            reason,
+                        },
+                    ));
+                }
+                Err(reject_reason) => {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        reject_reason,
+                        rejected_commands,
+                        pending_events,
+                    );
+                }
+            },
+            KernelCommand::DirectorSetEntityJamming {
+                target_entity_id,
+                jamming_ratio,
+                reason,
+            } => {
+                if !jamming_ratio.is_finite() || !(0.0..=1.0).contains(&jamming_ratio) {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        CommandRejectReason::InvalidDirectorParams,
+                        rejected_commands,
+                        pending_events,
+                    );
+                    return Ok(());
+                }
+                let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        CommandRejectReason::EntityNotFound,
+                        rejected_commands,
+                        pending_events,
+                    );
+                    return Ok(());
+                };
+                match self.ecs.get::<&mut CommsRuntimeComponent>(handle) {
+                    Ok(mut comms) => {
+                        comms.jamming_ratio = canonicalize_f32(jamming_ratio);
+                        *applied_commands += 1;
+                        pending_events.push((
+                            SyncTier::Operational,
+                            EventSourceKind::Director,
+                            FactPayload::DirectorAudit {
+                                intervention_kind: "set_entity_jamming".to_owned(),
+                                target_entity_id: Some(target_entity_id),
+                                zone_id: None,
+                                reason,
+                            },
+                        ));
+                    }
+                    Err(_) => {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::NoCommsComponent,
+                            rejected_commands,
+                            pending_events,
+                        );
+                    }
+                }
+            }
+            KernelCommand::DirectorSetSubsystemDamage {
+                target_entity_id,
+                subsystem_flags,
+                reason,
+            } => {
+                let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_entity_id,
+                        CommandRejectReason::EntityNotFound,
+                        rejected_commands,
+                        pending_events,
+                    );
+                    return Ok(());
+                };
+                match self.ecs.get::<&mut IntegrityComponent>(handle) {
+                    Ok(mut int) => {
+                        int.subsystem_flags = subsystem_flags;
+                        let overall_ratio_milli = (int.overall_ratio * 1000.0).round() as u16;
+                        drop(int);
+                        *applied_commands += 1;
+                        let fault_channel = EffectChannelId::try_new("DIRECTOR_FAULT")?;
+                        pending_events.push((
+                            SyncTier::Tactical,
+                            EventSourceKind::Director,
+                            FactPayload::EntityDamaged {
+                                target_entity_id,
+                                channel: fault_channel,
+                                overall_ratio_milli,
+                                subsystem_flags,
+                            },
+                        ));
+                        pending_events.push((
+                            SyncTier::Operational,
+                            EventSourceKind::Director,
+                            FactPayload::DirectorAudit {
+                                intervention_kind: "set_subsystem_damage".to_owned(),
+                                target_entity_id: Some(target_entity_id),
+                                zone_id: None,
+                                reason,
+                            },
+                        ));
+                    }
+                    Err(_) => {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::NoIntegrityComponent,
+                            rejected_commands,
+                            pending_events,
+                        );
+                    }
+                }
+            }
+            _ => {
+                return Err(KernelError::InvalidRuntimeParam {
+                    entity_id: source_entity_id,
+                    field: "KernelCommand",
+                    reason: "non-director command passed to apply_director_stage1_command",
+                });
+            }
+        }
+        Ok(())
     }
 
     fn stage_4_kinematics_terrain_resources_and_index(

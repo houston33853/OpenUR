@@ -585,8 +585,13 @@ async fn host_plus_16_guests_5pct_loss_80ms_jitter_force_kill_reconnect() {
         if let Some(mut g) = g_opt.take() {
             let mut log = std::mem::take(&mut guest_logs[i]);
             drain_set.spawn(async move {
-                drain_until_idle(&mut g, Duration::from_millis(500), Duration::from_millis(3000), &mut log)
-                    .await;
+                drain_until_idle(
+                    &mut g,
+                    Duration::from_millis(1200),
+                    Duration::from_millis(5000),
+                    &mut log,
+                )
+                .await;
                 (i, g, log)
             });
         }

@@ -30,7 +30,7 @@ fn rust_cpp20_python_golden_bytes_zero_divergence() {
     let cpp_src = proto_dir.join("tests/golden_verify.cpp");
     let py_src = proto_dir.join("tests/golden_verify.py");
 
-    let work_dir = repo_root.join("target/tmp/golden_1_3a");
+    let work_dir = repo_root.join(format!("target/tmp/golden_1_3a_{}", std::process::id()));
     let gen_dir = work_dir.join("generated");
     let _ = fs::remove_dir_all(&work_dir);
     fs::create_dir_all(&gen_dir).unwrap();

@@ -11,7 +11,7 @@ use our_spatial::{
 };
 
 use crate::components::{
-    CarrierBayComponent, ControlSlotSet, EmbarkedInComponent, IdentityComponent,
+    ActiveControlMode, CarrierBayComponent, ControlSlotSet, EmbarkedInComponent, IdentityComponent,
     IntegrityComponent, KinematicsStateComponent, TaskOrderComponent, TransformComponent,
 };
 use crate::events::{ControlFallbackReason, EventSourceKind, FactPayload, SyncTier};
@@ -339,7 +339,7 @@ impl SimWorld {
                 return Ok(());
             }
 
-            // Revoke any active remote control leases on child upon embarkation (`DYNAMIC_ARCHITECTURE §3.1`):
+            // Revoke any active remote or external onboard control leases on child upon embarkation (`DYNAMIC_ARCHITECTURE §3.1`):
             if let Ok(mut slots) = self.ecs.get::<&mut ControlSlotSet>(child_h) {
                 for slot in slots.slots.values_mut() {
                     if let Some(lease) = slot.active_lease.take() {
@@ -355,6 +355,20 @@ impl SimWorld {
                                 revoked_token: lease.lease_token,
                                 reason: ControlFallbackReason::EntityEmbarked,
                                 fallback_mode,
+                            },
+                        ));
+                    }
+                    if let Some(ob_lease) = slot.onboard_ai_lease.take() {
+                        slot.active_mode = ActiveControlMode::ScriptedBot;
+                        pending_events.push((
+                            SyncTier::Tactical,
+                            EventSourceKind::Rule,
+                            FactPayload::ControlLeaseFallback {
+                                entity_id: child_entity_id,
+                                slot_id: slot.slot_id.clone(),
+                                revoked_token: ob_lease.lease_token,
+                                reason: ControlFallbackReason::EntityEmbarked,
+                                fallback_mode: ActiveControlMode::ScriptedBot,
                             },
                         ));
                     }

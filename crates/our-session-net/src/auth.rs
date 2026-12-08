@@ -14,10 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use our_schema::FactionId;
 use our_sim_kernel::{
-    CommandRejectReason, ControlSlotSet, IdentityComponent, KernelCommand, SimWorld,
+    CommandRejectReason, ControlSlotSet, EffectAimTarget, IdentityComponent, KernelCommand,
+    SimWorld, TaskVerb,
 };
 
-use crate::wire::{DecodedWireCommand, PermissionMask};
+use crate::wire::{ClientSessionRole, DecodedWireCommand, PermissionMask};
 use crate::SessionError;
 
 /// Named orthogonal permissions matching `REQUIREMENTS.md §7.1` & `PermissionMask` bits `0..=7`.
@@ -172,12 +173,13 @@ pub struct AuthorityReject {
     pub detail: &'static str,
 }
 
-/// Verify both faction ownership and session lease ownership before queueing `cmd` into `SimWorld`
-/// (`AC-027` / `Step 1.3b.1`, prevents cross-faction spoofing and same-faction lease-token hijacking).
+/// Verify faction ownership, role scope (`OnboardAi` vs rear C2), and session lease ownership
+/// before queueing `cmd` into `SimWorld` (`AC-027` / `Step 1.3b.1` & `Step 1.4b.0`).
 pub fn verify_command_authority(
     world: &SimWorld,
     session_id: u64,
     session_faction: FactionId,
+    session_role: ClientSessionRole,
     cmd: &KernelCommand,
 ) -> Result<(), AuthorityReject> {
     let check_entity = |eid: u64| -> Result<(), AuthorityReject> {
@@ -196,7 +198,7 @@ pub fn verify_command_authority(
                 reason: CommandRejectReason::CrossFactionCommand,
                 detail: "cross-faction entity command forbidden",
             });
-        }
+        };
         Ok(())
     };
 
@@ -220,16 +222,129 @@ pub fn verify_command_authority(
             Ok(())
         };
 
+    let check_onboard_lease_holder =
+        |eid: u64, slot_id: &our_schema::Identifier| -> Result<(), AuthorityReject> {
+            let Some(handle) = world.ecs_handle(eid) else {
+                return Ok(());
+            };
+            if let Ok(slots) = world.ecs().get::<&ControlSlotSet>(handle) {
+                if let Some(slot) = slots.slots.get(slot_id) {
+                    if let Some(lease) = slot.onboard_ai_lease {
+                        if lease.holder_session_id != session_id {
+                            return Err(AuthorityReject {
+                                reason: CommandRejectReason::InvalidOrExpiredLease,
+                                detail: "onboard_ai_lease is held by a different session",
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+    if session_role == ClientSessionRole::OnboardAi {
+        return match cmd {
+            KernelCommand::AcquireOnboardAiLease {
+                target_entity_id, ..
+            } => check_entity(*target_entity_id),
+            KernelCommand::ReleaseOnboardAiLease {
+                target_entity_id,
+                slot_id,
+                ..
+            }
+            | KernelCommand::OnboardAiHeartbeat {
+                target_entity_id,
+                slot_id,
+                ..
+            }
+            | KernelCommand::OnboardAiSlotInput {
+                target_entity_id,
+                slot_id,
+                ..
+            } => {
+                check_entity(*target_entity_id)?;
+                check_onboard_lease_holder(*target_entity_id, slot_id)
+            }
+            KernelCommand::SetEmconLevel {
+                target_entity_id, ..
+            }
+            | KernelCommand::SetVisualMatching {
+                target_entity_id, ..
+            }
+            | KernelCommand::SetPosture {
+                target_entity_id, ..
+            } => {
+                check_entity(*target_entity_id)?;
+                if !world.has_active_onboard_ai_session(*target_entity_id, session_id) {
+                    return Err(AuthorityReject {
+                        reason: CommandRejectReason::InvalidOrExpiredLease,
+                        detail: "OnboardAI session must actively drive target entity in OnboardAI mode",
+                    });
+                }
+                Ok(())
+            }
+            KernelCommand::TriggerEffector {
+                target_entity_id,
+                aim,
+                ..
+            } => {
+                check_entity(*target_entity_id)?;
+                if !world.has_active_onboard_ai_session(*target_entity_id, session_id) {
+                    return Err(AuthorityReject {
+                        reason: CommandRejectReason::InvalidOrExpiredLease,
+                        detail: "OnboardAI session must actively drive target entity in OnboardAI mode",
+                    });
+                }
+                match aim {
+                    EffectAimTarget::PointEcef(_) => Ok(()),
+                    EffectAimTarget::EntityId(aim_eid) if *aim_eid == *target_entity_id => Ok(()),
+                    EffectAimTarget::EntityId(_) => Err(AuthorityReject {
+                        reason: CommandRejectReason::CrossFactionCommand,
+                        detail: "OnboardAI cannot aim by raw EntityId at external platforms",
+                    }),
+                    EffectAimTarget::TrackId(_) => Err(AuthorityReject {
+                        reason: CommandRejectReason::TrackNotFound,
+                        detail: "OnboardAI lacks rear-C2 TrackTable; aim via PointEcef from local sensor est_transform",
+                    }),
+                }
+            }
+            _ => Err(AuthorityReject {
+                reason: CommandRejectReason::RemoteTakeoverDisallowed,
+                detail: "OnboardAI edge session cannot issue rear-C2 theater commands",
+            }),
+        };
+    }
+
     match cmd {
+        KernelCommand::AcquireOnboardAiLease { .. }
+        | KernelCommand::ReleaseOnboardAiLease { .. }
+        | KernelCommand::OnboardAiHeartbeat { .. }
+        | KernelCommand::OnboardAiSlotInput { .. } => {
+            return Err(AuthorityReject {
+                reason: CommandRejectReason::RemoteTakeoverDisallowed,
+                detail: "onboard lease commands require an OnboardAI agent session",
+            });
+        }
         KernelCommand::SetMotionIntent { target_entity_id, .. }
         | KernelCommand::SetEmconLevel { target_entity_id, .. }
         | KernelCommand::AcquireControlLease { target_entity_id, .. }
         | KernelCommand::SetLocalControlMode { target_entity_id, .. }
         | KernelCommand::SetVisualMatching { target_entity_id, .. }
         | KernelCommand::SetPosture { target_entity_id, .. }
-        | KernelCommand::TriggerEffector { target_entity_id, .. }
         | KernelCommand::SetTdlMemberships { target_entity_id, .. } => {
             check_entity(*target_entity_id)?;
+        }
+        KernelCommand::TriggerEffector {
+            target_entity_id,
+            aim,
+            ..
+        } => {
+            check_entity(*target_entity_id)?;
+            // Anti-leakage (`AC-027`): direct `EntityId` aiming over QUIC is permitted ONLY for
+            // friendly targets (e.g. `RESOURCE_SUPPLY`); non-friendly targets must use `TrackId` or `PointEcef`.
+            if let EffectAimTarget::EntityId(aim_eid) = aim {
+                check_entity(*aim_eid)?;
+            }
         }
         KernelCommand::ReleaseControlLease {
             target_entity_id,
@@ -252,10 +367,17 @@ pub fn verify_command_authority(
         KernelCommand::MissionTask {
             entity_ids,
             org_ids,
+            verb,
+            designated_track_or_entity_id,
             ..
         } => {
             for &eid in entity_ids {
                 check_entity(eid)?;
+            }
+            if *verb == TaskVerb::Escort {
+                if let Some(escort_eid) = designated_track_or_entity_id {
+                    check_entity(*escort_eid)?;
+                }
             }
             for &org_id in org_ids {
                 if let Some(org) = world.catalog().orgs().get(org_id) {
@@ -286,10 +408,15 @@ pub fn verify_command_authority(
             check_entity(*carrier_entity_id)?;
             check_entity(*child_entity_id)?;
         }
-        KernelCommand::SetGnssDenialZone { .. } | KernelCommand::ClearGnssDenialZone { .. } => {
+        KernelCommand::SetGnssDenialZone { .. }
+        | KernelCommand::ClearGnssDenialZone { .. }
+        | KernelCommand::DirectorSpawnEntity { .. }
+        | KernelCommand::DirectorDespawnEntity { .. }
+        | KernelCommand::DirectorSetEntityJamming { .. }
+        | KernelCommand::DirectorSetSubsystemDamage { .. } => {
             return Err(AuthorityReject {
                 reason: CommandRejectReason::RemoteTakeoverDisallowed,
-                detail: "GNSS denial zones require DirectorIntervention",
+                detail: "Director commands require DirectorIntervention",
             });
         }
     }

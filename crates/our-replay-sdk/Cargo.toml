@@ -1,0 +1,21 @@
+[package]
+name = "our-replay-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "M7: Deterministic RollingReplayBuffer checkpoint ring, read-only ReplayTime cursor, chapter indexing, and isolated time-travel SimWorld Fork engine"
+
+[dependencies]
+our-schema = { path = "../our-schema" }
+our-sim-kernel = { path = "../our-sim-kernel" }
+our-spatial = { path = "../our-spatial" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+glam.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

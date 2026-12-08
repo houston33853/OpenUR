@@ -2728,6 +2728,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "our-agent-sdk"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "our-schema",
+ "our-session-net",
+ "our-sim-kernel",
+ "our-spatial",
+ "quinn",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "our-debug-2d"
 version = "0.1.0"
 dependencies = [
@@ -2743,6 +2758,19 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "our-replay-sdk"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "our-schema",
+ "our-sim-kernel",
+ "our-spatial",
+ "proptest",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2765,6 +2793,7 @@ dependencies = [
  "bytes",
  "glam",
  "libm",
+ "our-replay-sdk",
  "our-schema",
  "our-sim-kernel",
  "our-spatial",

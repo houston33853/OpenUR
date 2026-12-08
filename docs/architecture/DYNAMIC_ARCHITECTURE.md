@@ -25,7 +25,7 @@ flowchart TB
     subgraph Client["viewport 進程 (C++20 純表演表現層)"]
         C_NET["QUIC 客戶端接收/發送執行緒"]
         C_ASSET["異步資源工作池 (Cesium Native + M5 HTTP Range + KTX2 解碼)"]
-        C_RENDER["主渲染執行緒 (Google Filament + Floating Origin ENU + Dear ImGui)"]
+        C_RENDER["主渲染執行緒 (Google Filament + f64 相機相對矩陣 + RmlUi)"]
         C_NET -->|"ObservedState / FactEvent / ReplayFrame"| C_RENDER
         C_ASSET -->|"就緒網格 / 貼圖 / 回退 A0-A1 狀態"| C_RENDER
         C_RENDER -->|"Command / ControlInput"| C_NET
@@ -47,19 +47,19 @@ flowchart TB
 ```mermaid
 flowchart TD
     T0["Stage 0: 時鐘推進與輸入收斂 (按 tick, client_seq, entity_id 嚴格排序)"]
-    T1["Stage 1: 離散指令與導演干預裁決 (生成/編組/ROE/租約變更 -> FactEvent)"]
-    T2["Stage 2: 通信鏈路與 C2 拓撲評估 (計算延遲/干擾 -> 觸發斷鏈自動降級)"]
+    T1["Stage 1: 導演干預與本地席位解鎖裁決 (實體增刪即刷新空間索引)"]
+    T2["Stage 2: 物理通信鏈路評估 + C2 下行在途佇列投遞與離散指令裁決"]
     T3["Stage 3: ControlSlot 仲裁與自治步進 (HumanRemote > SimulatedOp > OnboardAI > ScriptedBot)"]
     T4["Stage 4: 運動學積分、地形約束與彈道推進 (query_env + 重建 3D ECEF 空間索引)"]
     T5["Stage 5: 感知探測與目標跟蹤更新 (DEM 通視 LOS + 主動輻射暴露 -> TrackTable)"]
-    T6["Stage 6: 多通道作用、AOE 場結算與 Layer 1 規則觸發 (生成 FactEvent 與 IHL 審計)"]
-    T7["Stage 7: 規範化 state_hash 計算、快照歸檔與投影分發"]
+    T6["Stage 6: 多通道作用、AOE 場結算、Layer 1 規則與 C2 上行遙測在途投遞"]
+    T7["Stage 7: 規範化 state_hash 計算、快照歸檔與防洩漏投影分發"]
 
     T0 --> T1 --> T2 --> T3 --> T4 --> T5 --> T6 --> T7
 ```
 
 - **快進執行循環**：當請求倍速為 `Nx` 且未暫停時，外層步進器在單個現實幀週期內連續呼叫 `tick(Δt_fixed)` `K` 次；若實測 CPU 耗時超過預算上限，`actual_speed` 自動平滑下調但不跳步、不修改 `Δt_fixed`。
-- **導演干預收斂鐵律（`Stage 1` 唯一入口）**：一切運行期 `DirectorInterventionCmd`（動態增刪實體、注入電磁干擾、分系統故障、更新 GNSS 拒止區）必須統一進入 `Stage 0 -> Stage 1` 輸入隊列裁決，並強制產出帶 `EventSourceKind::Director` 與 `reason` 的不可變 `FactEvent`；嚴禁在網路收包處繞過流水線直接場外改寫 `SimWorld` 狀態，以確保 `RollingReplayBuffer` 重演與時間線 `Fork` 100% 因果一致。
+- **導演干預收斂鐵律（`Stage 1` 唯一入口）**：一切運行期 `DirectorInterventionCmd`（動態增刪實體 `spawn_entity` / `despawn_entity`、注入電磁干擾 `set_entity_jamming`、注入分系統故障 `set_subsystem_damage`、更新/清除 GNSS 拒止區 `set_gnss_denial_zone` / `clear_gnss_denial_zone`）必須統一轉換為 `KernelCommand` 進入 `Stage 0 -> Stage 1` 輸入隊列裁決（唯獨 `tick == 0` 開房暫停預部署態允許透過同一套 Canonical 執行器寫入 `tick = 0` 基準態，絕不回溯改寫任何已提交 `tick >= 1` 的狀態），並在當步 `TickReport.committed_inputs` 完整留存，同時強制產出帶 `EventSourceKind::Director` 與 `reason` 的 `director_audit` `FactEvent`（投影層僅對 `DIRECTING` 權限可見，零跨陣營 `EntityId` 洩漏）；若 `Stage 1` 發生實體增刪，立即重建 3D ECEF 空間索引供同一步 `Stage 2` 通信拓撲評估使用。
 
 ---
 
@@ -84,37 +84,46 @@ stateDiagram-v2
 
 ---
 
-### 3.2 動態接管、斷鏈兜底與異步外部 AI 運行時序
+### 3.2 C2 物理鏈路延遲/斷鏈、動態接管與雙模式異步外部 AI 運行時序
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Player as 真人玩家 (Client)
-    participant Net as our-session-net (QUIC)
-    participant Kernel as our-sim-kernel (Tick Loop)
-    participant RemoteAI as 外部 SimulatedOperatorAI
-    participant Onboard as 機載 OnboardAI (Wasm/內置)
+    actor Player as 真人指揮/遙控 (Client)
+    participant RemoteAI as 外部 SimulatedOperatorAI (後方席位)
+    participant Net as our-session-net (QUIC 閘門/投影)
+    participant Kernel as our-sim-kernel (8-Stage Loop)
+    participant Onboard as 外部/內置 OnboardAI (前線機載端側)
 
-    Note over Kernel,RemoteAI: 常態：後方操作員 AI 透過遠程鏈路控制無人機
-    RemoteAI-->>Net: 異步提交 ControlInput(target_tick=T+2)
-    Net->>Kernel: 在 tick T+2 注入控制輸入
-
-    Player->>Net: 請求接管 ControlSlot("main")
-    Net->>Kernel: Command::AcquireLease(EntityId, "main")
-    Kernel-->>Net: FactEvent::ControlChanged(HumanRemote) + LeaseToken
-    Net-->>Player: 授權確認 + 切換外置攝像頭視角
-
-    loop 低倍速實時微操 (1x)
-        Player->>Net: ControlInput(航向/速度意圖)
-        Net->>Kernel: 依包線積分推進權威座標
+    Note over Player,Kernel: 階段 A：高延遲鏈路命令在途飛行與中途斷鏈風險 (1.4a.0b)
+    Player->>Net: 下達衛通/水聲編隊 MissionTask
+    Net->>Kernel: Stage 1 計算單程物理延遲 Δticks -> 入列 in_flight_c2_commands
+    Kernel-->>Net: FactEvent::CommandDispatched(arrival_tick)
+    alt 信號抵達 arrival_tick 時下行仍可達
+        Kernel->>Kernel: Stage 2b 投遞生效 -> MissionOrderAssigned
+    else 信號飛行途中遭遇強 EM_JAMMING / 山體遮蔽斷鏈
+        Kernel-->>Net: FactEvent::CommandDeliveryFailed(CommsLinkLost)
     end
 
-    Note over Kernel: 單位飛入山谷盲區 / 遭遇 EM_JAMMING
+    Note over RemoteAI,Onboard: 階段 B：雙模式外部 AI 正交並存與真人動態搶佔 (1.4b)
+    Onboard->>Net: AcquireLease(UAV#3, role=ONBOARD_AI)
+    Net->>Kernel: 綁定 onboard_ai_lease (僅下發本機感知 + 加鹽本機航跡)
+    RemoteAI->>Net: AcquireLease(UAV#3, role=SIMULATED_OPERATOR_AI)
+    Net->>Kernel: 授予遠程 active_lease (OnboardAI 自動退居心跳熱備)
+    Player->>Net: 真人點擊接管 ControlSlot
+    Kernel-->>Net: 搶佔為 HumanRemote (保存 RemoteAI 為 standby)
+
+    Note over Kernel,Onboard: 階段 C：突遭電磁壓制斷鏈 -> 機載 AI 零延遲接力與上行態勢凍結
     Kernel->>Kernel: Stage 2 判定 CommsNode.link_state = Lost
-    Kernel->>Kernel: 吊銷 HumanRemote LeaseToken -> 切換 OnboardAI
-    Kernel-->>Net: FactEvent::LinkLost + ControlFallback(OnboardAI)
-    Kernel->>Onboard: 由機載 AI 依據本機感知自主執行返航/盤旋條令
-    Net-->>Player: 顯示斷鏈告警與最後已知位置殘影(保留觀察)
+    Kernel->>Kernel: Stage 3 吊銷遠程 active_lease -> 切換 ActiveControlMode::OnboardAI
+    Kernel-->>Net: FactEvent::CommsLinkChanged(Lost) + ControlLeaseFallback(OnboardAI)
+    Net-->>Player: 停止實時 StateFrame -> 凍結最後回傳位置並隨時間擴大誤差橢圓
+    Onboard->>Net: 提交機載 ControlInput / SetPosture(Stealth)
+    Net->>Kernel: 直通內部航電匯流排 (零 C2 延遲、不受斷鏈阻斷)
+
+    opt 外部 OnboardAI 進程阻塞 > 2s 或崩潰斷連
+        Kernel->>Kernel: Stage 3 看門狗吊銷 onboard_ai_lease -> 降級 ScriptedBot (時鐘零卡頓)
+    end
 ```
 
 ---
@@ -186,6 +195,39 @@ flowchart LR
     F --> G["ChannelContribution × 目標 ResistanceMapping"]
     G --> H["按通道分別更新: StructuralIntegrity / SubsystemMask / CommsNode / PropertyBag / ResourcePool"]
     H --> I["輸出不可變 FactEvent (含 BDA 不確定性投影給觀測者)"]
+```
+
+---
+
+### 3.6 3D 表現視口單幀流水線：`Cesium` 異步流送與 `RmlUi DataModel` 正交疊加時序（`2.1a.2–2.1a.3`）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as 鍵鼠操作 / F12 面板交互
+    participant SDL as SDL2 Event & HiDPI
+    participant Rml as RmlUiFilamentBridge (UI View)
+    participant Globe as PlanetaryGlobeScene (3D View)
+    participant Cesium as CesiumTilesetBridge (our_cesium_tiles)
+    participant Filament as FilamentContext (Metal / Vulkan)
+
+    User->>SDL: 鼠標點擊/拖拽/滾輪/鍵盤
+    SDL->>Rml: process_sdl_event(按 drawable/logical 縮放座標)
+    alt F12 隱藏 HUD
+        Rml->>Rml: clear_interaction_state() 清除 hover 與 focus
+    else HUD 捕獲鼠標/鍵盤
+        Rml-->>Globe: propagate=false (阻斷 3D 相機誤觸發)
+    else 未命中 UI 元素
+        SDL->>Globe: 更新經緯度/距離/俯仰角 (f64)
+    end
+
+    Globe->>Cesium: compute_camera_frustum_and_apply() + update()
+    Cesium-->>Globe: Worker 執行 glTF 解碼/質心重定基 + 主線程零迴圈上傳 Vertex/Index/Texture
+    Globe->>Filament: 更新相機相對 f64->f32 Transform 與動態 [near_m, far_m]
+
+    Rml->>Rml: flush_deferred_destructions(frame_seq >= ready_after_frame)
+    Rml->>Rml: Context::Update() (DataModel 響應式同步) + Context::Render() (ui_rmlui.filamat)
+    Filament->>Filament: render_views({globe.view(), hud.view()}) 雙 View 正交合成
 ```
 
 ---

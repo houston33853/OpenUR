@@ -19,6 +19,7 @@ use our_session_net::wire::pb;
 use our_session_net::StateFrame;
 
 const MAX_EVENT_LOG_ENTRIES: usize = 256;
+const MAX_CHAPTER_MILESTONES: usize = 64;
 /// Maximum simulation speed multiplier permitting direct stick-level `ControlSlot` takeover
 /// without forcing a synchronous fallback to `1x` (`UX_AND_MULTI_ECHELON_OPS.md §3.3`).
 pub const MAX_DIRECT_TAKEOVER_SPEED: f32 = 2.0;
@@ -35,7 +36,8 @@ impl EntityKey {
     #[inline]
     pub const fn from_pb_info_kind(info_kind: i32, id: u64) -> Self {
         Self {
-            is_track: info_kind != (pb::InfoKind::Actual as i32),
+            is_track: info_kind != (pb::InfoKind::Actual as i32)
+                && info_kind != (pb::InfoKind::Reported as i32),
             id,
         }
     }
@@ -43,7 +45,7 @@ impl EntityKey {
     #[inline]
     pub const fn from_wire_info_kind(info_kind: WireInfoKind, id: u64) -> Self {
         Self {
-            is_track: !matches!(info_kind, WireInfoKind::Actual),
+            is_track: !matches!(info_kind, WireInfoKind::Actual | WireInfoKind::Reported),
             id,
         }
     }
@@ -127,6 +129,51 @@ pub struct LeaseStatusNotice {
     pub reject_reason: String,
 }
 
+/// Client-side tracking of server-driven independent `ReplayTime` playback (`1.4a.2`, `AC-023`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayViewStatus {
+    pub in_replay_mode: bool,
+    pub replay_tick: u64,
+    pub replay_speed: f32,
+    pub earliest_available_tick: u64,
+    pub latest_available_tick: u64,
+    pub last_reject_reason: Option<String>,
+}
+
+impl Default for ReplayViewStatus {
+    fn default() -> Self {
+        Self {
+            in_replay_mode: false,
+            replay_tick: 0,
+            replay_speed: 1.0,
+            earliest_available_tick: 0,
+            latest_available_tick: 0,
+            last_reject_reason: None,
+        }
+    }
+}
+
+/// Leak-filtered tactical milestone indexed for one-click timeline chapter jump (`1.4a.2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChapterMilestone {
+    pub tick: u64,
+    pub seq_in_tick: u64,
+    pub event_type: String,
+    pub related_entity_id: Option<u64>,
+}
+
+/// Outcome of an online `ForkSessionReq` (`1.4a.2`, `AC-024`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkRoomNotice {
+    pub accepted: bool,
+    pub session_name: String,
+    pub forked_tick: u64,
+    pub quic_addr: String,
+    pub cert_sha256: String,
+    pub state_hash_hex: String,
+    pub reject_reason: String,
+}
+
 /// Point-in-time read-only world presentation snapshot (separately stored for `live` vs `frozen`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SandboxSnapshot {
@@ -159,11 +206,16 @@ impl Default for SandboxSnapshot {
     }
 }
 
-/// Complete client-side presentation controller separating `live` network ingestion from optional
-/// locally frozen `PresentationTime`, camera Floating Origin `LocalEnuFrame`, and bookmarks.
+/// Complete client-side presentation controller separating `live` network ingestion from
+/// server-driven `ReplayTime` (`replay`) and optional locally frozen `PresentationTime`,
+/// camera Floating Origin `LocalEnuFrame`, chapter milestones, and bookmarks.
 #[derive(Debug, Clone)]
 pub struct SandboxViewState {
     pub live: SandboxSnapshot,
+    pub replay: SandboxSnapshot,
+    pub replay_status: ReplayViewStatus,
+    pub chapters: VecDeque<ChapterMilestone>,
+    pub last_fork_notice: Option<ForkRoomNotice>,
     frozen_snapshot: Option<SandboxSnapshot>,
     pub active_tier: SyncTier,
     pub camera_anchor_lla: LlaCoord,
@@ -182,6 +234,10 @@ impl SandboxViewState {
         let camera_enu = LocalEnuFrame::from_lla(initial_anchor_lla);
         Self {
             live: SandboxSnapshot::default(),
+            replay: SandboxSnapshot::default(),
+            replay_status: ReplayViewStatus::default(),
+            chapters: VecDeque::with_capacity(MAX_CHAPTER_MILESTONES),
+            last_fork_notice: None,
             frozen_snapshot: None,
             active_tier: SyncTier::Tactical,
             camera_anchor_lla: initial_anchor_lla,
@@ -284,14 +340,19 @@ impl SandboxViewState {
         }
     }
 
-    /// Freeze local `PresentationTime` snapshot while network keeps updating `self.live`.
+    /// Freeze local `PresentationTime` snapshot while network keeps updating `self.live` / `self.replay`.
     pub fn freeze_presentation(&mut self) {
         if self.frozen_snapshot.is_none() {
-            self.frozen_snapshot = Some(self.live.clone());
+            let active = if self.replay_status.in_replay_mode {
+                self.replay.clone()
+            } else {
+                self.live.clone()
+            };
+            self.frozen_snapshot = Some(active);
         }
     }
 
-    /// Unfreeze `PresentationTime`, jumping smoothly back to the continuously updated `self.live`.
+    /// Unfreeze `PresentationTime`, jumping smoothly back to active `ReplayTime` or `live`.
     pub fn unfreeze_presentation(&mut self) {
         self.frozen_snapshot = None;
     }
@@ -301,10 +362,21 @@ impl SandboxViewState {
         self.frozen_snapshot.is_some()
     }
 
-    /// Active snapshot displayed to the renderer (`frozen_snapshot` when frozen, otherwise `live`).
+    #[inline]
+    pub fn is_in_replay_mode(&self) -> bool {
+        self.replay_status.in_replay_mode
+    }
+
+    /// Active snapshot displayed to the renderer (`frozen_snapshot` > `replay` > `live`).
     #[inline]
     pub fn displayed(&self) -> &SandboxSnapshot {
-        self.frozen_snapshot.as_ref().unwrap_or(&self.live)
+        if let Some(ref frozen) = self.frozen_snapshot {
+            frozen
+        } else if self.replay_status.in_replay_mode {
+            &self.replay
+        } else {
+            &self.live
+        }
     }
 
     /// Save current view on bookmark stack and fly camera cleanly to `target_ecef` (`L_Tactical`).
@@ -341,9 +413,12 @@ impl SandboxViewState {
         self.live.requested_speed = welcome.actual_speed.max(1.0);
         self.live.actual_speed = welcome.actual_speed;
         self.live.is_paused = welcome.is_paused;
+        self.replay_status.earliest_available_tick =
+            self.replay_status.earliest_available_tick.min(welcome.current_tick);
+        self.replay_status.latest_available_tick = welcome.current_tick;
     }
 
-    /// Apply any incoming reliable `ServerEnvelope` cleanly onto `self.live`.
+    /// Apply any incoming reliable `ServerEnvelope` cleanly onto `self.live` or `self.replay`.
     pub fn apply_server_envelope(&mut self, env: pb::ServerEnvelope) {
         let Some(payload) = env.payload else {
             return;
@@ -355,6 +430,51 @@ impl SandboxViewState {
                 self.live.requested_speed = sync.requested_speed;
                 self.live.actual_speed = sync.actual_speed;
                 self.live.is_paused = sync.is_paused;
+                self.replay_status.latest_available_tick = self
+                    .replay_status
+                    .latest_available_tick
+                    .max(sync.server_tick);
+            }
+            pb::server_envelope::Payload::ReplayStatus(st) => {
+                self.replay_status.earliest_available_tick = st.earliest_available_tick;
+                self.replay_status.latest_available_tick = self
+                    .replay_status
+                    .latest_available_tick
+                    .max(st.latest_available_tick);
+                if st.accepted {
+                    let entered = !self.replay_status.in_replay_mode && st.in_replay_mode;
+                    self.replay_status.in_replay_mode = st.in_replay_mode;
+                    self.replay_status.replay_tick = st.replay_tick;
+                    self.replay_status.replay_speed = st.replay_speed;
+                    self.replay_status.last_reject_reason = None;
+                    self.replay.server_tick = st.replay_tick;
+                    self.replay.requested_speed = st.replay_speed;
+                    self.replay.actual_speed = st.replay_speed;
+                    self.replay.is_paused = st.replay_speed == 0.0;
+                    if entered {
+                        // Entering ReplayTime automatically releases active live stick leases on server.
+                        self.live.active_leases.clear();
+                        self.replay.events.clear();
+                    }
+                } else {
+                    self.replay_status.last_reject_reason = Some(st.reject_reason);
+                }
+            }
+            pb::server_envelope::Payload::ForkAck(ack) => {
+                let state_hash_hex: String = ack
+                    .state_hash
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                self.last_fork_notice = Some(ForkRoomNotice {
+                    accepted: ack.accepted,
+                    session_name: ack.session_name,
+                    forked_tick: ack.forked_tick,
+                    quic_addr: ack.quic_addr,
+                    cert_sha256: ack.cert_sha256,
+                    state_hash_hex,
+                    reject_reason: ack.reject_reason,
+                });
             }
             pb::server_envelope::Payload::LeaseAck(ack) => {
                 if ack.granted {
@@ -375,7 +495,6 @@ impl SandboxViewState {
                 });
             }
             pb::server_envelope::Payload::SnapshotBatch(batch) => {
-                self.live.server_tick = self.live.server_tick.max(batch.server_tick);
                 let mut next_units = BTreeMap::new();
                 for e in batch.entities {
                     let Some(tf) = e.est_transform else {
@@ -391,7 +510,14 @@ impl SandboxViewState {
                         .est_vel_ecef
                         .map_or([0.0, 0.0, 0.0], |v| [v.x as f32, v.y as f32, v.z as f32]);
                     let sym = e.symbol.unwrap_or_default();
-                    let key = EntityKey::from_pb_info_kind(e.info_kind, e.track_or_entity_id);
+                    let key = if sym.affiliation == pb::Affiliation::Friendly as i32 {
+                        EntityKey {
+                            is_track: false,
+                            id: e.track_or_entity_id,
+                        }
+                    } else {
+                        EntityKey::from_pb_info_kind(e.info_kind, e.track_or_entity_id)
+                    };
                     next_units.insert(
                         key,
                         EntityViewEntry {
@@ -414,14 +540,35 @@ impl SandboxViewState {
                         },
                     );
                 }
-                self.live.units = next_units;
+                if batch.is_replay_frame {
+                    self.replay.server_tick = batch.server_tick;
+                    self.replay_status.replay_tick = batch.server_tick;
+                    self.replay.units = next_units;
+                } else {
+                    self.live.server_tick = self.live.server_tick.max(batch.server_tick);
+                    self.replay_status.latest_available_tick = self
+                        .replay_status
+                        .latest_available_tick
+                        .max(batch.server_tick);
+                    self.live.units = next_units;
+                }
             }
             pb::server_envelope::Payload::TacticalGraphics(batch) => {
-                self.live.server_tick = self.live.server_tick.max(batch.server_tick);
+                let target = if self.replay_status.in_replay_mode {
+                    self.replay.server_tick = batch.server_tick;
+                    &mut self.replay.graphics
+                } else {
+                    self.live.server_tick = self.live.server_tick.max(batch.server_tick);
+                    self.replay_status.latest_available_tick = self
+                        .replay_status
+                        .latest_available_tick
+                        .max(batch.server_tick);
+                    &mut self.live.graphics
+                };
                 let mut next_graphics = if batch.replace_layer {
                     Vec::with_capacity(batch.graphics.len())
                 } else {
-                    let mut existing = std::mem::take(&mut self.live.graphics);
+                    let mut existing = std::mem::take(target);
                     existing.retain(|g| !batch.removed_graphic_ids.contains(&g.graphic_id));
                     existing
                 };
@@ -440,22 +587,51 @@ impl SandboxViewState {
                         hole_rings,
                     });
                 }
-                self.live.graphics = next_graphics;
+                *target = next_graphics;
             }
             pb::server_envelope::Payload::FactEvents(batch) => {
-                self.live.server_tick = self.live.server_tick.max(batch.to_tick);
-                for ev in batch.events {
-                    self.ingest_fact_event(ev);
+                if batch.is_replay_stream {
+                    self.replay.server_tick = batch.to_tick;
+                    self.replay_status.replay_tick = batch.to_tick;
+                    for ev in batch.events {
+                        self.ingest_fact_event(ev, true);
+                    }
+                } else {
+                    self.live.server_tick = self.live.server_tick.max(batch.to_tick);
+                    self.replay_status.latest_available_tick = self
+                        .replay_status
+                        .latest_available_tick
+                        .max(batch.to_tick);
+                    for ev in batch.events {
+                        self.ingest_fact_event(ev, false);
+                    }
                 }
             }
         }
     }
 
-    /// Apply an unreliable high-frequency 56B `StateFrame` datagram cleanly onto `self.live`.
+    /// Apply an unreliable high-frequency 56B `StateFrame` datagram cleanly onto `self.live` or `self.replay`.
     pub fn apply_state_frame(&mut self, frame: StateFrame) {
         match frame {
-            StateFrame::Unit { tick, records, .. } => {
-                self.live.server_tick = self.live.server_tick.max(tick);
+            StateFrame::Unit {
+                is_replay_frame,
+                tick,
+                records,
+                ..
+            } => {
+                let target_snap = if is_replay_frame {
+                    if !self.replay_status.in_replay_mode {
+                        return;
+                    }
+                    self.replay.server_tick = tick;
+                    self.replay_status.replay_tick = tick;
+                    &mut self.replay
+                } else {
+                    self.live.server_tick = self.live.server_tick.max(tick);
+                    self.replay_status.latest_available_tick =
+                        self.replay_status.latest_available_tick.max(tick);
+                    &mut self.live
+                };
                 for rec in records {
                     let key = EntityKey::from_wire_info_kind(rec.info_kind, rec.track_or_entity_id);
                     let info_kind_i32 = wire_info_to_pb(rec.info_kind) as i32;
@@ -463,7 +639,7 @@ impl SandboxViewState {
                     let comms_state = wire_link_to_pb(rec.link_state) as i32;
                     let control_mode = wire_ctrl_to_pb(rec.control_mode) as i32;
 
-                    if let Some(existing) = self.live.units.get_mut(&key) {
+                    if let Some(existing) = target_snap.units.get_mut(&key) {
                         existing.pos_ecef = rec.pos_ecef;
                         existing.vel_mps = rec.vel_ecef_mps;
                         existing.health_ratio = health_ratio;
@@ -471,7 +647,7 @@ impl SandboxViewState {
                         existing.control_mode = control_mode;
                         existing.observed_tick = tick;
                     } else {
-                        self.live.units.insert(
+                        target_snap.units.insert(
                             key,
                             EntityViewEntry {
                                 key,
@@ -499,8 +675,25 @@ impl SandboxViewState {
                     }
                 }
             }
-            StateFrame::Cluster { tick, records, .. } => {
-                self.live.server_tick = self.live.server_tick.max(tick);
+            StateFrame::Cluster {
+                is_replay_frame,
+                tick,
+                records,
+                ..
+            } => {
+                let target_snap = if is_replay_frame {
+                    if !self.replay_status.in_replay_mode {
+                        return;
+                    }
+                    self.replay.server_tick = tick;
+                    self.replay_status.replay_tick = tick;
+                    &mut self.replay
+                } else {
+                    self.live.server_tick = self.live.server_tick.max(tick);
+                    self.replay_status.latest_available_tick =
+                        self.replay_status.latest_available_tick.max(tick);
+                    &mut self.live
+                };
                 let mut next = BTreeMap::new();
                 for rec in records {
                     next.insert(
@@ -517,12 +710,12 @@ impl SandboxViewState {
                         },
                     );
                 }
-                self.live.clusters = next;
+                target_snap.clusters = next;
             }
         }
     }
 
-    fn ingest_fact_event(&mut self, ev: pb::FactEvent) {
+    fn ingest_fact_event(&mut self, ev: pb::FactEvent, is_replay_stream: bool) {
         let related_entity_id = extract_related_entity_id(&ev.payload_json);
         let is_alert = matches!(
             ev.event_type.as_str(),
@@ -532,25 +725,73 @@ impl SandboxViewState {
                 | "track_detected"
                 | "ihl_audit_alert"
                 | "command_rejected"
+                | "command_delivery_failed"
         );
-        if ev.event_type == "control_lease_released" || ev.event_type == "control_lease_fallback" {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&ev.payload_json) {
-                let inner = v.as_object().and_then(|m| m.values().next()).and_then(|x| x.as_object());
-                if let Some(obj) = inner {
-                    if let (Some(eid), Some(slot)) = (
-                        obj.get("entity_id").and_then(|x| x.as_u64()),
-                        obj.get("slot_id").and_then(|x| x.as_str()),
-                    ) {
-                        self.live.active_leases.remove(&(eid, slot.to_owned()));
+        let is_chapter = matches!(
+            ev.event_type.as_str(),
+            "director_audit"
+                | "entity_damaged"
+                | "comms_link_changed"
+                | "control_lease_fallback"
+                | "ihl_audit_alert"
+                | "track_detected"
+        );
+        if is_chapter
+            && !self
+                .chapters
+                .iter()
+                .any(|c| c.tick == ev.tick && c.seq_in_tick == ev.seq_in_tick)
+        {
+            if self.chapters.len() >= MAX_CHAPTER_MILESTONES {
+                self.chapters.pop_front();
+            }
+            self.chapters.push_back(ChapterMilestone {
+                tick: ev.tick,
+                seq_in_tick: ev.seq_in_tick,
+                event_type: ev.event_type.clone(),
+                related_entity_id,
+            });
+        }
+
+        if !is_replay_stream {
+            if ev.event_type == "entity_despawned" {
+                if let Some(eid) = related_entity_id {
+                    if self.selected_unit.is_some_and(|sel| !sel.is_track && sel.id == eid) {
+                        self.selected_unit = None;
+                    }
+                    self.live
+                        .active_leases
+                        .retain(|&(lease_eid, _), _| lease_eid != eid);
+                }
+            }
+            if ev.event_type == "control_lease_released"
+                || ev.event_type == "control_lease_fallback"
+            {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&ev.payload_json) {
+                    let inner = v
+                        .as_object()
+                        .and_then(|m| m.values().next())
+                        .and_then(|x| x.as_object());
+                    if let Some(obj) = inner {
+                        if let (Some(eid), Some(slot)) = (
+                            obj.get("entity_id").and_then(|x| x.as_u64()),
+                            obj.get("slot_id").and_then(|x| x.as_str()),
+                        ) {
+                            self.live.active_leases.remove(&(eid, slot.to_owned()));
+                        }
                     }
                 }
             }
         }
+
+        let target_events = if is_replay_stream {
+            &mut self.replay.events
+        } else {
+            &mut self.live.events
+        };
         let summary = format!("[t={}] {}", ev.tick, ev.event_type);
         if ev.event_type == "missing_dem_tile" {
-            if let Some(existing) = self
-                .live
-                .events
+            if let Some(existing) = target_events
                 .iter_mut()
                 .find(|e| e.event_type == "missing_dem_tile")
             {
@@ -560,10 +801,10 @@ impl SandboxViewState {
                 return;
             }
         }
-        if self.live.events.len() >= MAX_EVENT_LOG_ENTRIES {
-            self.live.events.pop_front();
+        if target_events.len() >= MAX_EVENT_LOG_ENTRIES {
+            target_events.pop_front();
         }
-        self.live.events.push_back(AlertEventEntry {
+        target_events.push_back(AlertEventEntry {
             tick: ev.tick,
             seq_in_tick: ev.seq_in_tick,
             event_type: ev.event_type,

@@ -3,3 +3,6 @@ devlog/
 /target/
 **/proptest-regressions/
 /references/
+/viewport/build/
+/.cache/
+/compile_commands.json

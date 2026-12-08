@@ -8,7 +8,7 @@
 
 | 通道類型 | QUIC 承載方式 | 編碼格式 | 承載內容與背壓規則 |
 |---|---|---|---|
-| **可靠全序控制/事件通道** | QUIC Bidirectional `Stream` | **Protobuf (`our_protocol.proto`)** | `ClientHello`、`ServerWelcome`、`SubscriptionUpdate`、`CommandEnvelope`、`FactEventBatch`、`ControlLeaseAck`、`ObservedSnapshotBatch`。<br>*背壓*：超過安全水位時觸發 `Snapshot Resync`。 |
+| **可靠全序控制/事件通道** | QUIC Bidirectional `Stream` | **Protobuf (`our_protocol.proto`)** | `ClientHello`、`ServerWelcome`、`SubscriptionUpdate`、`CommandEnvelope`、`FactEventBatch`、`ControlLeaseAck`、`ObservedSnapshotBatch`、`ReplayStatusAck`、`ForkSessionAck`。<br>*背壓*：超過安全水位時觸發 `Snapshot Resync`。 |
 | **高頻批量運動狀態通道** | QUIC Unreliable `Datagram` | **固定小端緊湊二進位 (`StateFrame`)** | 僅傳輸視窗內已授權實體的實時位置、速度、四元數姿態與狀態掩碼。<br>*背壓*：隊列滿時直接丟棄舊報文，絕不排隊阻塞。 |
 
 ---

@@ -99,6 +99,15 @@ impl PermissionMask {
     pub const OPERATOR_DEFAULT: Self =
         Self(Self::OBSERVATION.0 | Self::INTERACTION.0 | Self::CONTROL.0 | Self::ANALYSIS.0);
 
+    /// Maximum least-privilege ceiling permitted for automated `is_agent_client` AI sessions (`1.4b.0`).
+    pub const AGENT_MAX: Self =
+        Self(Self::OBSERVATION.0 | Self::INTERACTION.0 | Self::CONTROL.0);
+
+    #[inline]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
     #[inline]
     pub fn try_from_bits(bits: u32) -> Result<Self, SessionError> {
         if (bits & !Self::ALL.0) != 0 {
@@ -440,6 +449,17 @@ pub fn fact_event_from_pb(raw: &pb::FactEvent) -> Result<FactEvent, SessionError
     })
 }
 
+/// Authenticated client control & perception domain (`REQUIREMENTS.md §5.1`, Step `1.4b.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClientSessionRole {
+    /// Rear-C2 human player (`ClientHello.is_agent_client == false`).
+    HumanRemote,
+    /// Rear-C2 external AI operator (`is_agent_client == true, agent_role == SIMULATED_OPERATOR_AI`).
+    SimulatedOperatorAi,
+    /// Front-line onboard edge-compute AI (`is_agent_client == true, agent_role == ONBOARD_AI`).
+    OnboardAi,
+}
+
 /// Session-aware classification of a wire [`pb::CommandEnvelope`] into either simulation kernel
 /// commands or room-level session commands (`SetTimeScale`, `DirectorIntervention`, `ReplaySeek`, `Fork`).
 #[derive(Debug, Clone, PartialEq)]
@@ -465,11 +485,11 @@ pub enum DecodedWireCommand {
     },
 }
 
-/// Decode and validate a wire [`pb::CommandEnvelope`] using the authenticated session's identity.
+/// Decode and validate a wire [`pb::CommandEnvelope`] using the authenticated session's identity and role.
 pub fn decode_command_envelope(
     env: &pb::CommandEnvelope,
     holder_session_id: u64,
-    lease_kind: RemoteControlKind,
+    role: ClientSessionRole,
 ) -> Result<DecodedWireCommand, SessionError> {
     let payload = env.payload.as_ref().ok_or_else(|| SessionError::InvalidWirePayload {
         context: "CommandEnvelope.payload",
@@ -478,28 +498,65 @@ pub fn decode_command_envelope(
 
     use pb::command_envelope::Payload as P;
     match payload {
-        P::AcquireLease(req) => Ok(DecodedWireCommand::Kernel(vec![
-            KernelCommand::AcquireControlLease {
-                target_entity_id: req.entity_id,
-                slot_id: Identifier::try_new(req.slot_id.clone())?,
-                holder_session_id,
-                kind: lease_kind,
-            },
-        ])),
-        P::ReleaseLease(req) => Ok(DecodedWireCommand::Kernel(vec![
-            KernelCommand::ReleaseControlLease {
-                target_entity_id: req.entity_id,
-                slot_id: Identifier::try_new(req.slot_id.clone())?,
-                lease_token: req.lease_token,
-            },
-        ])),
-        P::LeaseHeartbeat(req) => Ok(DecodedWireCommand::Kernel(vec![
-            KernelCommand::LeaseHeartbeat {
-                target_entity_id: req.entity_id,
-                slot_id: Identifier::try_new(req.slot_id.clone())?,
-                lease_token: req.lease_token,
-            },
-        ])),
+        P::AcquireLease(req) => {
+            let slot_id = Identifier::try_new(req.slot_id.clone())?;
+            let cmd = match role {
+                ClientSessionRole::OnboardAi => KernelCommand::AcquireOnboardAiLease {
+                    target_entity_id: req.entity_id,
+                    slot_id,
+                    holder_session_id,
+                },
+                ClientSessionRole::SimulatedOperatorAi => KernelCommand::AcquireControlLease {
+                    target_entity_id: req.entity_id,
+                    slot_id,
+                    holder_session_id,
+                    kind: RemoteControlKind::SimulatedOperatorAI,
+                },
+                ClientSessionRole::HumanRemote => KernelCommand::AcquireControlLease {
+                    target_entity_id: req.entity_id,
+                    slot_id,
+                    holder_session_id,
+                    kind: RemoteControlKind::HumanRemote,
+                },
+            };
+            Ok(DecodedWireCommand::Kernel(vec![cmd]))
+        }
+        P::ReleaseLease(req) => {
+            let slot_id = Identifier::try_new(req.slot_id.clone())?;
+            let cmd = match role {
+                ClientSessionRole::OnboardAi => KernelCommand::ReleaseOnboardAiLease {
+                    target_entity_id: req.entity_id,
+                    slot_id,
+                    lease_token: req.lease_token,
+                },
+                ClientSessionRole::SimulatedOperatorAi | ClientSessionRole::HumanRemote => {
+                    KernelCommand::ReleaseControlLease {
+                        target_entity_id: req.entity_id,
+                        slot_id,
+                        lease_token: req.lease_token,
+                    }
+                }
+            };
+            Ok(DecodedWireCommand::Kernel(vec![cmd]))
+        }
+        P::LeaseHeartbeat(req) => {
+            let slot_id = Identifier::try_new(req.slot_id.clone())?;
+            let cmd = match role {
+                ClientSessionRole::OnboardAi => KernelCommand::OnboardAiHeartbeat {
+                    target_entity_id: req.entity_id,
+                    slot_id,
+                    lease_token: req.lease_token,
+                },
+                ClientSessionRole::SimulatedOperatorAi | ClientSessionRole::HumanRemote => {
+                    KernelCommand::LeaseHeartbeat {
+                        target_entity_id: req.entity_id,
+                        slot_id,
+                        lease_token: req.lease_token,
+                    }
+                }
+            };
+            Ok(DecodedWireCommand::Kernel(vec![cmd]))
+        }
         P::ControlInput(input) => {
             if input.trigger_effector_mask != 0 {
                 return Err(SessionError::InvalidWirePayload {
@@ -519,12 +576,23 @@ pub fn decode_command_envelope(
                 input.desired_yaw_rate,
                 input.desired_pitch_or_climb,
             )?;
-            let mut cmds = vec![KernelCommand::ControlSlotInput {
-                target_entity_id: input.entity_id,
-                slot_id,
-                lease_token: input.lease_token,
-                intent,
-            }];
+            let slot_cmd = match role {
+                ClientSessionRole::OnboardAi => KernelCommand::OnboardAiSlotInput {
+                    target_entity_id: input.entity_id,
+                    slot_id,
+                    lease_token: input.lease_token,
+                    intent,
+                },
+                ClientSessionRole::SimulatedOperatorAi | ClientSessionRole::HumanRemote => {
+                    KernelCommand::ControlSlotInput {
+                        target_entity_id: input.entity_id,
+                        slot_id,
+                        lease_token: input.lease_token,
+                        intent,
+                    }
+                }
+            };
+            let mut cmds = vec![slot_cmd];
             if input.requested_posture != pb::PostureState::PostureUnspecified as i32 {
                 cmds.push(KernelCommand::SetPosture {
                     target_entity_id: input.entity_id,
@@ -655,10 +723,10 @@ pub fn decode_command_envelope(
             params_json: cmd.params_json.clone(),
         }),
         P::ReplaySeek(cmd) => {
-            if !cmd.replay_speed.is_finite() || cmd.replay_speed <= 0.0 {
+            if !cmd.replay_speed.is_finite() || cmd.replay_speed < 0.0 {
                 return Err(SessionError::InvalidWirePayload {
                     context: "ReplaySeekReq.replay_speed",
-                    reason: "replay_speed must be finite and > 0".to_owned(),
+                    reason: "replay_speed must be finite and >= 0 (0.0 = paused scrubbing)".to_owned(),
                 });
             }
             Ok(DecodedWireCommand::ReplaySeek {

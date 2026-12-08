@@ -1,0 +1,244 @@
+div, p, h1 {
+    display: block;
+}
+
+body {
+    font-family: Arial;
+    font-size: 13dp;
+    color: #e6eef8;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+}
+
+#hud-panel {
+    position: absolute;
+    top: 14dp;
+    left: 14dp;
+    width: 420dp;
+    padding: 12dp 14dp;
+    background-color: #0b121ee0;
+    border: 1dp #2b4260;
+    border-radius: 6dp;
+    pointer-events: auto;
+}
+
+.hud-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-bottom: 8dp;
+    margin-bottom: 8dp;
+    border-bottom: 1dp #20324a;
+}
+
+.hud-title {
+    font-size: 14dp;
+    font-weight: bold;
+    color: #f4f8ff;
+}
+
+.backend-badge {
+    font-size: 11dp;
+    font-weight: bold;
+    color: #38bdf8;
+    background-color: #13283f;
+    border: 1dp #255078;
+    border-radius: 4dp;
+    padding: 2dp 7dp;
+}
+
+.telemetry-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 4dp;
+    margin-bottom: 8dp;
+}
+
+.stat-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.stat-label {
+    color: #8ca3bf;
+    font-size: 12dp;
+}
+
+.stat-value {
+    color: #e2ecf7;
+    font-size: 12dp;
+}
+
+.error-banner {
+    margin-top: 4dp;
+    padding: 5dp 8dp;
+    background-color: #3b1318d9;
+    border: 1dp #8f2d38;
+    border-radius: 4dp;
+    color: #ffb4bc;
+    font-size: 11dp;
+}
+
+.section-divider {
+    height: 1dp;
+    background-color: #20324a;
+    margin: 8dp 0;
+}
+
+.section-label {
+    font-size: 11dp;
+    font-weight: bold;
+    color: #7dd3fc;
+    margin-bottom: 6dp;
+}
+
+.pill-row {
+    display: flex;
+    gap: 6dp;
+    margin-bottom: 8dp;
+}
+
+.pill-btn {
+    flex: 1;
+    text-align: center;
+    padding: 5dp 6dp;
+    font-size: 12dp;
+    color: #b7c8dd;
+    background-color: #131e30;
+    border: 1dp #2b4260;
+    border-radius: 4dp;
+    cursor: pointer;
+}
+
+.pill-btn:hover {
+    background-color: #1b2c45;
+    border-color: #466e9d;
+    color: #ffffff;
+}
+
+.pill-btn.active {
+    background-color: #184973;
+    border-color: #38bdf8;
+    color: #ffffff;
+    font-weight: bold;
+}
+
+.control-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6dp;
+}
+
+.slider-row {
+    display: flex;
+    align-items: center;
+    gap: 8dp;
+}
+
+.slider-label {
+    width: 112dp;
+    color: #9cb2cc;
+    font-size: 12dp;
+}
+
+.slider-input-wrap {
+    flex: 1;
+    display: flex;
+    align-items: center;
+}
+
+.slider-val {
+    width: 68dp;
+    text-align: right;
+    color: #e2ecf7;
+    font-size: 12dp;
+}
+
+input.range {
+    width: 100%;
+    height: 14dp;
+}
+
+input.range slidertrack {
+    height: 5dp;
+    margin-top: 4dp;
+    background-color: #1c2c42;
+    border: 1dp #2c4463;
+    border-radius: 3dp;
+}
+
+input.range sliderbar {
+    width: 12dp;
+    height: 14dp;
+    background-color: #38bdf8;
+    border-radius: 3dp;
+    cursor: pointer;
+}
+
+input.range sliderbar:hover,
+input.range sliderbar:active {
+    background-color: #7dd3fc;
+}
+
+input.range sliderarrowdec,
+input.range sliderarrowinc {
+    width: 0dp;
+    height: 0dp;
+}
+
+.checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: 8dp;
+    margin: 2dp 0;
+    cursor: pointer;
+}
+
+input.checkbox {
+    width: 14dp;
+    height: 14dp;
+    background-color: #131e30;
+    border: 1dp #3b597d;
+    border-radius: 3dp;
+    cursor: pointer;
+}
+
+input.checkbox:checked {
+    background-color: #38bdf8;
+    border-color: #7dd3fc;
+}
+
+.cam-row {
+    display: flex;
+    gap: 6dp;
+    margin-top: 2dp;
+}
+
+.action-btn {
+    flex: 1;
+    text-align: center;
+    padding: 5dp 6dp;
+    font-size: 11dp;
+    color: #dbeafe;
+    background-color: #16263b;
+    border: 1dp #2c4a6e;
+    border-radius: 4dp;
+    cursor: pointer;
+}
+
+.action-btn:hover {
+    background-color: #1e3757;
+    border-color: #38bdf8;
+}
+
+.action-btn:active {
+    background-color: #0f2944;
+}
+
+.hint-foot {
+    margin-top: 8dp;
+    font-size: 11dp;
+    color: #6d85a3;
+}

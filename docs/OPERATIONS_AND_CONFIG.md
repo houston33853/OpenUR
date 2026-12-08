@@ -69,6 +69,32 @@ cargo run -p our-debug-2d -- \
   - `--font <path.ttf/.ttc>`：顯式指定自定義中文字型路徑（未指定時自動探測 macOS / Linux / Windows 系統原生漢字字型）；
   - `--lat <deg> --lon <deg> [--extent-km <km>]`：覆蓋想定預設初始鏡頭錨點與視界半徑。
 
+### 2.4 C++20 3D 表現視口 `our-viewport` 與離線地球生成器 `our-gen-wgs84-tileset`
+
+```bash
+# 1. 拉取並緩存原廠 Cesium Native v0.67.0 + vcpkg 依賴（支持系統代理與企業自簽 CA）
+#    （正常 cmake -S viewport --preset ... 時會自動觸發，無需手動重複執行）
+CURL_CA_BUNDLE=/etc/ssl/cert.pem ./viewport/cmake/bootstrap_cesium_native.sh
+
+# 2. 使用統一 LLVM / Clang 工具鏈配置並編譯（自動生成 build/compile_commands.json 供 clangd）
+cmake -S viewport --preset release
+cmake --build --preset release -j
+
+# 3. 執行全套無頭離屏 CTest 驗證套件（debug / release 皆可）
+ctest --preset release --output-on-failure
+
+# 4. 啟動預設 WGS84 3D 地球與 RmlUi 診斷視口（預設載入編譯期生成的離線 OGC 3D Tiles 1.1 地球）
+./viewport/build/release/our-viewport
+
+# 5. 流送自定義在線/本地 3D Tiles 1.1 端點或執行萬級 CSM 四檔基準測試
+./viewport/build/release/our-viewport --tileset-url https://example.com/tileset.json --quality ultra
+./viewport/build/release/our-viewport --scene instanced --benchmark-presets --headless
+```
+
+- **Windows / macOS / Linux 統一開發工具鏈建議（Antigravity / VS Code）**：
+  - 三端統一採用 **LLVM (`clang++` + `clangd` + `lldb`) + `CMake Presets` + `Ninja`**（macOS 直接複用 AppleClang/Xcode + Homebrew `cmake`/`ninja`；Windows 推薦安裝 LLVM + Ninja + Visual Studio Windows SDK 頭文件庫；Linux 直接安裝 `clang`、`lld`、`ninja-build`），配合倉庫根目錄 `.clangd` 與自動導出的 `compile_commands.json`，即可獲得跨平台一致的靜態分析與調試體驗。
+- **代理與證書環境變數**：[bootstrap_cesium_native.sh](../viewport/cmake/bootstrap_cesium_native.sh) 已透傳 `CURL_CA_BUNDLE`、`SSL_CERT_FILE`、`GIT_SSL_CAINFO`、`HTTP_PROXY` 與 `HTTPS_PROXY` 給 `vcpkg` 與系統 `curl`。
+
 ---
 
 ## 三、服務端配置文件規範（[config/server.example.toml](../config/server.example.toml)）
@@ -135,5 +161,5 @@ permissions = ["observation", "interaction", "control", "directing", "analysis",
 1. **主開發機環境實證狀態（macOS `Darwin arm64`）**：
    - 已就緒並通過全量實測：`rustc 1.100.1`、`cargo 1.100.1`、`protoc`、`clang++`（C++20）、`cmake 4.3.2`、`python3`。
 2. **當前工程進度定位**：
-   - **階段 `1.1`（`our-spatial`）**、**階段 `1.2`（`our-schema` + `our-sim-kernel`）** 與 **階段 `1.3`（`1.3a` 跨語言黃金字節與 `our-server`、`1.3b` 8 維權限/`AC-027` 零洩漏/1+16 弱網壓測、`1.3c` `CoverageMerge` 布爾聯集 + `our-debug-2d` 雙語可玩 2D 態勢沙盤 + 零硬編碼想定部署）已全部完成實作並通過 Debug/Release 共 228 項自動化測試（0 失敗、0 警告）**。
-   - **下一步待推進階段**：**第一期 → 階段 `1.4`（`1.4a` `RollingReplayBuffer` 實時滾動回看與時間旅行 `Fork` + 導演干預收斂入 `Stage 1` 輸入隊列；`1.4b` 異步外部策略 Agent SDK）**。
+   - **第一期全線（`1.1a`–`1.4b`：`our-spatial`、`our-schema`、`our-sim-kernel`、`our-session-net`、`our-replay-sdk`、`our-agent-sdk`、`our-debug-2d` 與 Python QUIC SDK）** 及 **第二期 `2.1a.0–2.1a.3`（`Filament` 跨平台 PBR、萬級實例化 CSM 四檔熱切換、`Cesium Native -> Filament` 符號隔離 WGS84 `3D Tiles 1.1` 行星視口與單一 `RmlUi` 聲明式 HUD 全面替代 `Dear ImGui`）** 均已完成實作並通過自動化測試驗收。
+   - **下一步待推進階段**：**第二期 → 階段 `2.1b`（`our-viewport` 雙通道 QUIC 客戶端接入 `our-server` + `f64` `FloatingOrigin` 動態實體與四頻渲染解耦驗證）**。

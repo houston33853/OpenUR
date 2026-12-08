@@ -291,6 +291,28 @@ impl FusedContact {
     }
 }
 
+/// Derive a stable, non-zero, cryptographically non-invertible local onboard `track_id`
+/// scoped to `(salt, observer_entity_id, truth_entity_id)` (`AC-027` + `REQUIREMENTS.md §5.1`).
+///
+/// Setting bit 62 (`0x4000_0000_0000_0000`) guarantees the resulting `u64` is always non-zero
+/// and strictly disjoint from rear-C2 `TrackTable` `1..N` sequential track IDs.
+#[inline]
+pub fn derive_salted_onboard_track_id(
+    salt: &[u8; 32],
+    observer_entity_id: EntityId,
+    truth_entity_id: EntityId,
+) -> u64 {
+    let mut buf = [0u8; 22 + 32 + 8 + 8];
+    buf[..22].copy_from_slice(b"OUR_ONBOARD_TRACK_V1::");
+    buf[22..54].copy_from_slice(salt);
+    buf[54..62].copy_from_slice(&observer_entity_id.to_le_bytes());
+    buf[62..70].copy_from_slice(&truth_entity_id.to_le_bytes());
+    let digest = our_schema::ContentHash::compute(&buf);
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&digest.as_bytes()[..8]);
+    (u64::from_le_bytes(raw) & 0x3FFF_FFFF_FFFF_FFFF) | 0x4000_0000_0000_0000
+}
+
 #[inline]
 fn single_sensor_uncertainty_and_conf(
     domain: SensorDomain,
@@ -353,6 +375,418 @@ impl SimWorld {
             .unwrap_or_default()
     }
 
+    fn build_spatial_target_snapshot(
+        &self,
+        entity_id: EntityId,
+        handle: hecs::Entity,
+        sim_time_sec: f64,
+        missing_dem_tiles: &mut BTreeSet<DemTileKey>,
+    ) -> Result<Option<SpatialTargetSnapshot>, KernelError> {
+        if self.ecs.get::<&EmbarkedInComponent>(handle).is_ok() {
+            return Ok(None);
+        }
+        let Ok(tf) = self.ecs.get::<&TransformComponent>(handle) else {
+            return Ok(None);
+        };
+        let identity = self.ecs.get::<&IdentityComponent>(handle).map_err(|_| {
+            KernelError::CorruptEntityState {
+                entity_id,
+                reason: "missing mandatory IdentityComponent in Stage 5",
+            }
+        })?;
+        let zone = tf.transform.space_zone();
+        let pos = tf.transform.pos_ecef();
+        let lla = ecef_to_lla(pos)?;
+        let env_sample = self.env.query_env(zone, pos, sim_time_sec)?;
+        if let Some(tile) = env_sample.missing_tile_warning() {
+            missing_dem_tiles.insert(tile);
+        }
+        let alt = lla.alt_m();
+        let is_submerged = env_sample
+            .water_surface_alt_m
+            .is_some_and(|w| alt <= w + 1.0);
+        let is_strictly_underwater = env_sample
+            .water_surface_alt_m
+            .is_some_and(|w| alt < w - 1.0);
+
+        let vel_ecef = match self.ecs.get::<&KinematicsStateComponent>(handle) {
+            Ok(k) => {
+                let v = k.kinematics.vel_ecef();
+                [
+                    canonicalize_f64(v.x),
+                    canonicalize_f64(v.y),
+                    canonicalize_f64(v.z),
+                ]
+            }
+            Err(_) => [0.0, 0.0, 0.0],
+        };
+
+        let (sensor_power_intact, comms_power_intact) =
+            match self.ecs.get::<&IntegrityComponent>(handle) {
+                Ok(int) => {
+                    let pwr =
+                        int.overall_ratio > 0.0 && !int.subsystem_flags.contains(SubsystemMask::POWER);
+                    (
+                        pwr && !int.subsystem_flags.contains(SubsystemMask::SENSOR),
+                        pwr && !int.subsystem_flags.contains(SubsystemMask::COMMS),
+                    )
+                }
+                Err(_) => (true, true),
+            };
+
+        let posture_state = self
+            .ecs
+            .get::<&PostureComponent>(handle)
+            .map(|p| p.posture)
+            .unwrap_or(PostureState::Combat);
+        let stealth_mult = if posture_state == PostureState::Stealth {
+            self.catalog
+                .get_template_by_hash(&identity.template_hash)
+                .and_then(|t| t.components().posture())
+                .map_or(1.0, |p| p.stealth_signature_mult())
+        } else {
+            1.0
+        };
+
+        let (emcon_level, obs_jamming, can_upload_to_faction, has_active_comms_tx) =
+            match self.ecs.get::<&CommsRuntimeComponent>(handle) {
+                Ok(comms) => {
+                    let upload_ok = comms.is_c2_anchor || comms.link_state != LinkState::Lost;
+                    let active_tx = comms_power_intact
+                        && !comms.spec.bearers().is_empty()
+                        && matches!(comms.emcon_level, EmconLevel::Charlie | EmconLevel::Delta);
+                    (
+                        comms.emcon_level,
+                        comms.effective_jamming_ratio(),
+                        upload_ok,
+                        active_tx,
+                    )
+                }
+                // Un-commsed fixed sensors (e.g. wired static EW radar) upload directly.
+                Err(_) => (EmconLevel::Delta, 0.0, true, false),
+            };
+
+        let sensors = self
+            .ecs
+            .get::<&SensorMountSet>(handle)
+            .map(|s| s.sensors.clone())
+            .unwrap_or_default();
+        let has_active_radar = sensor_power_intact
+            && matches!(emcon_level, EmconLevel::Charlie | EmconLevel::Delta)
+            && sensors
+                .iter()
+                .any(|s| s.active_emitter() || s.domain() == SensorDomain::ActiveRadar);
+
+        let (base_rcs, base_eo, base_ac, base_em, decoy) =
+            match self.ecs.get::<&SignaturesComponent>(handle) {
+                Ok(s) => {
+                    let d = s.spec.decoy_emitter().and_then(|dec| {
+                        if posture_state == PostureState::Stealth || emcon_level == EmconLevel::Alpha
+                        {
+                            None
+                        } else {
+                            Some((
+                                dec.spoofed_rcs_m2(),
+                                dec.spoofed_em_emission(),
+                                dec.spoofed_function_code().clone(),
+                            ))
+                        }
+                    });
+                    (
+                        s.spec.radar_cross_section_m2(),
+                        s.spec.electro_optical_ir_sig(),
+                        s.spec.acoustic_sig(),
+                        s.spec.em_passive_emission(),
+                        d,
+                    )
+                }
+                Err(_) => (0.0, 0.0, 0.0, 0.0, None),
+            };
+
+        let decoy_rcs = decoy.as_ref().map_or(0.0, |(r, _, _)| *r);
+        let decoy_em = decoy.as_ref().map_or(0.0, |(_, e, _)| *e);
+
+        // Emission Exposure Symmetry (`INFO_WAR_AND_COMMS.md §2.1, §4.1`):
+        // Full EMCON_ALPHA silences all electromagnetic emissions; Charlie/Delta expose radar & comms.
+        let effective_em = match emcon_level {
+            EmconLevel::Alpha => 0.0,
+            EmconLevel::Bravo => base_em * stealth_mult,
+            EmconLevel::Charlie => {
+                base_em * stealth_mult
+                    + decoy_em * 0.5
+                    + if has_active_comms_tx { 0.25 } else { 0.0 }
+                    + if has_active_radar { 0.75 } else { 0.0 }
+            }
+            EmconLevel::Delta => {
+                base_em * stealth_mult
+                    + decoy_em
+                    + if has_active_comms_tx { 0.85 } else { 0.0 }
+                    + if has_active_radar { 2.50 } else { 0.0 }
+            }
+        };
+
+        Ok(Some(SpatialTargetSnapshot {
+            entity_id,
+            faction_id: identity.faction_id,
+            zone,
+            transform: tf.transform,
+            vel_ecef,
+            is_submerged,
+            is_strictly_underwater,
+            vis_factor: env_sample.visibility_factor,
+            effective_rcs: base_rcs * stealth_mult + decoy_rcs,
+            effective_eo: base_eo * stealth_mult,
+            effective_ac: base_ac * stealth_mult,
+            effective_em,
+            decoy,
+            sensors,
+            sensor_power_intact,
+            emcon_level,
+            obs_jamming,
+            can_upload_to_faction,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_single_sensor_hit(
+        &self,
+        obs: &SpatialTargetSnapshot,
+        sensor: &our_schema::SensorSpec,
+        tgt: &SpatialTargetSnapshot,
+        active_emcon_scale: f64,
+        radar_jam_scale: f64,
+        sim_time_sec: f64,
+        missing_dem_tiles: &mut BTreeSet<DemTileKey>,
+    ) -> Result<Option<(ImpactZone, f32, f32)>, KernelError> {
+        if tgt.faction_id == obs.faction_id {
+            return Ok(None);
+        }
+
+        let (raw_sig, medium_scale) = match sensor.domain() {
+            SensorDomain::ActiveRadar => {
+                if tgt.is_strictly_underwater {
+                    return Ok(None);
+                }
+                (tgt.effective_rcs, active_emcon_scale * radar_jam_scale)
+            }
+            SensorDomain::PassiveEsm => {
+                if tgt.is_strictly_underwater {
+                    return Ok(None);
+                }
+                (tgt.effective_em, 1.0)
+            }
+            SensorDomain::ElectroOpticalIr => {
+                if obs.is_strictly_underwater != tgt.is_strictly_underwater {
+                    return Ok(None);
+                }
+                let vis = ((obs.vis_factor as f64) * (tgt.vis_factor as f64))
+                    .max(0.0)
+                    .sqrt();
+                let water_scale = if obs.is_strictly_underwater { 0.05 } else { 1.0 };
+                (tgt.effective_eo, vis * water_scale)
+            }
+            SensorDomain::Acoustic => {
+                if obs.is_submerged {
+                    if !tgt.is_submerged {
+                        return Ok(None);
+                    }
+                } else if tgt.is_strictly_underwater {
+                    return Ok(None);
+                }
+                (tgt.effective_ac, 1.0)
+            }
+        };
+
+        if raw_sig < sensor.min_detectable_sig() || medium_scale <= 0.0 {
+            return Ok(None);
+        }
+
+        let sig_gain = ((raw_sig / (4.0 * sensor.min_detectable_sig())) as f64)
+            .clamp(0.0, 1.0)
+            .sqrt();
+        let eff_range_m = (sensor.max_range_m() as f64) * sig_gain * medium_scale;
+        if eff_range_m <= 1.0 {
+            return Ok(None);
+        }
+
+        let obs_pos = obs.transform.pos_ecef();
+        let tgt_pos = tgt.transform.pos_ecef();
+        let delta = tgt_pos.as_dvec3() - obs_pos.as_dvec3();
+        let dist_sq = delta.length_squared();
+        if dist_sq > eff_range_m * eff_range_m {
+            return Ok(None);
+        }
+        if !within_fov_cone(obs.transform.ori_quat(), delta, sensor.fov_rad()) {
+            return Ok(None);
+        }
+
+        let los = self
+            .env
+            .query_los(obs.zone, obs_pos, tgt.zone, tgt_pos, sim_time_sec)?;
+        if let Some(tile) = los.first_missing_tile {
+            missing_dem_tiles.insert(tile);
+        }
+        if !los.clear {
+            return Ok(None);
+        }
+
+        let dist_m = dist_sq.sqrt();
+        let bearing_rad = tangent_bearing_rad(obs_pos, tgt_pos).unwrap_or(0.0);
+        let (uncertainty, conf) = single_sensor_uncertainty_and_conf(
+            sensor.domain(),
+            dist_m,
+            eff_range_m,
+            tgt_pos,
+            bearing_rad,
+        );
+        let range_frac = (dist_m / eff_range_m) as f32;
+        Ok(Some((uncertainty, conf, range_frac)))
+    }
+
+    /// Evaluate read-only local onboard sensor detections for a single front-line platform
+    /// (`REQUIREMENTS.md §5.1` + `AC-027`, Step `1.4b.0`).
+    ///
+    /// - Completely independent of `CommsRuntimeComponent.link_state` (an `OnboardAI` inside a jammed
+    ///   or `EMCON_ALPHA` UAV still sees through its own local EO/IR / passive sensors!).
+    /// - Mutates ZERO `SimWorld` state (`state_hash` and `TrackTable` remain untouched).
+    /// - Assigns cryptographically salted opaque `track_or_entity_id`s and sorts output by
+    ///   `track_or_entity_id` so enemy ground-truth `EntityId`s are NEVER leaked on the wire.
+    pub fn project_onboard_sensor_contacts(
+        &self,
+        observer_entity_id: EntityId,
+        track_id_salt: &[u8; 32],
+    ) -> Result<Vec<ProjectedTrackObservation>, KernelError> {
+        let Some(&obs_handle) = self.ordered_entities.get(&observer_entity_id) else {
+            return Ok(Vec::new());
+        };
+        let tick = self.clock.current_tick();
+        let sim_time_sec = (tick as f64) * self.clock.fixed_dt_sec();
+        let mut ignored_missing = BTreeSet::new();
+        let Some(obs) = self.build_spatial_target_snapshot(
+            observer_entity_id,
+            obs_handle,
+            sim_time_sec,
+            &mut ignored_missing,
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        if !obs.sensor_power_intact || obs.sensors.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let obs_pos = obs.transform.pos_ecef();
+        let mut target_cache: BTreeMap<EntityId, Option<SpatialTargetSnapshot>> = BTreeMap::new();
+        let mut local_contacts: BTreeMap<EntityId, FusedContact> = BTreeMap::new();
+
+        for sensor in &obs.sensors {
+            if (sensor.active_emitter() || sensor.domain() == SensorDomain::ActiveRadar)
+                && matches!(obs.emcon_level, EmconLevel::Alpha | EmconLevel::Bravo)
+            {
+                continue;
+            }
+            if matches!(
+                sensor.domain(),
+                SensorDomain::ActiveRadar | SensorDomain::PassiveEsm
+            ) && obs.is_strictly_underwater
+            {
+                continue;
+            }
+            let active_emcon_scale =
+                if sensor.active_emitter() && obs.emcon_level == EmconLevel::Charlie {
+                    0.70_f64
+                } else {
+                    1.0_f64
+                };
+            let radar_jam_scale = if sensor.domain() == SensorDomain::ActiveRadar {
+                (1.0 - 0.5 * (obs.obs_jamming as f64)).clamp(0.15, 1.0)
+            } else {
+                1.0_f64
+            };
+            let search_sphere = BoundingSphereEcef::try_new(
+                obs.zone,
+                obs_pos,
+                sensor.max_range_m() as f64,
+            )?;
+            let candidates = self.spatial_index.query_sphere(&search_sphere);
+            for tgt_eid in candidates {
+                if tgt_eid == observer_entity_id {
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(e) = target_cache.entry(tgt_eid) {
+                    let snap_opt = match self.ordered_entities.get(&tgt_eid) {
+                        Some(&h) => self.build_spatial_target_snapshot(
+                            tgt_eid,
+                            h,
+                            sim_time_sec,
+                            &mut ignored_missing,
+                        )?,
+                        None => None,
+                    };
+                    e.insert(snap_opt);
+                }
+                let Some(Some(tgt)) = target_cache.get(&tgt_eid) else {
+                    continue;
+                };
+                if let Some((uncertainty, conf, range_frac)) = self.evaluate_single_sensor_hit(
+                    &obs,
+                    sensor,
+                    tgt,
+                    active_emcon_scale,
+                    radar_jam_scale,
+                    sim_time_sec,
+                    &mut ignored_missing,
+                )? {
+                    local_contacts
+                        .entry(tgt_eid)
+                        .or_insert_with(FusedContact::new)
+                        .push_hit(observer_entity_id, sensor.domain(), conf, uncertainty, range_frac);
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(local_contacts.len());
+        for (tgt_eid, fused) in local_contacts {
+            let Some(Some(tgt)) = target_cache.get(&tgt_eid) else {
+                continue;
+            };
+            let uncertainty = fused.best_zone.unwrap_or_else(|| {
+                ImpactZone::new_canonical(tgt.transform.pos_ecef(), 100.0, 100.0, 0.0)
+            });
+            let mut confidence =
+                canonicalize_f32((1.0 - fused.sum_log_miss).clamp(0.0, 0.98) as f32);
+            let has_non_em_confirm = fused.min_eo_range_frac.is_some_and(|frac| frac <= 0.60);
+            let (spoofed_function_code, decoy_unmasked) = match &tgt.decoy {
+                Some((_, _, spoof_fn)) if !has_non_em_confirm => {
+                    confidence = canonicalize_f32(confidence.min(0.65));
+                    (Some(spoof_fn.clone()), false)
+                }
+                Some(_) => (None, true),
+                None => (None, false),
+            };
+            let salted_tid =
+                derive_salted_onboard_track_id(track_id_salt, observer_entity_id, tgt_eid);
+            out.push(ProjectedTrackObservation {
+                track_or_entity_id: salted_tid,
+                info_kind: InfoKind::Observed,
+                first_observed_tick: tick,
+                last_observed_tick: tick,
+                confidence,
+                est_transform: tgt.transform,
+                est_vel_ecef: tgt.vel_ecef,
+                pos_uncertainty: uncertainty,
+                apparent_rcs_m2: canonicalize_f32(tgt.effective_rcs),
+                apparent_em_emission: canonicalize_f32(tgt.effective_em),
+                spoofed_function_code,
+                decoy_unmasked,
+                detected_modalities: fused.modalities,
+            });
+        }
+        // Sort by opaque salted track ID so array ordering never leaks ascending truth EntityIds.
+        out.sort_by_key(|o| o.track_or_entity_id);
+        Ok(out)
+    }
+
     /// Execute Stage 5 multi-modal sensing, Stealth/EMCON signature modulation, LOS raymarching,
     /// and per-faction `TrackTable` updates in strictly ascending `EntityId` / `FactionId` order.
     pub(crate) fn evaluate_stage_5_sensors_and_tracks(
@@ -366,168 +800,16 @@ impl SimWorld {
 
         // 1. Collect authoritative physical signatures & active emitter states (ascending EntityId).
         for (&entity_id, &handle) in &self.ordered_entities {
-            if self.ecs.get::<&EmbarkedInComponent>(handle).is_ok() {
-                continue;
-            }
-            let Ok(tf) = self.ecs.get::<&TransformComponent>(handle) else {
-                continue;
-            };
-            let identity = self.ecs.get::<&IdentityComponent>(handle).map_err(|_| {
-                KernelError::CorruptEntityState {
-                    entity_id,
-                    reason: "missing mandatory IdentityComponent in Stage 5",
-                }
-            })?;
-            let zone = tf.transform.space_zone();
-            let pos = tf.transform.pos_ecef();
-            let lla = ecef_to_lla(pos)?;
-            let env_sample = self.env.query_env(zone, pos, sim_time_sec)?;
-            if let Some(tile) = env_sample.missing_tile_warning() {
-                missing_dem_tiles.insert(tile);
-            }
-            let alt = lla.alt_m();
-            let is_submerged = env_sample
-                .water_surface_alt_m
-                .is_some_and(|w| alt <= w + 1.0);
-            let is_strictly_underwater = env_sample
-                .water_surface_alt_m
-                .is_some_and(|w| alt < w - 1.0);
-
-            let vel_ecef = match self.ecs.get::<&KinematicsStateComponent>(handle) {
-                Ok(k) => {
-                    let v = k.kinematics.vel_ecef();
-                    [canonicalize_f64(v.x), canonicalize_f64(v.y), canonicalize_f64(v.z)]
-                }
-                Err(_) => [0.0, 0.0, 0.0],
-            };
-
-            let (sensor_power_intact, comms_power_intact) =
-                match self.ecs.get::<&IntegrityComponent>(handle) {
-                    Ok(int) => {
-                        let pwr = int.overall_ratio > 0.0
-                            && !int.subsystem_flags.contains(SubsystemMask::POWER);
-                        (
-                            pwr && !int.subsystem_flags.contains(SubsystemMask::SENSOR),
-                            pwr && !int.subsystem_flags.contains(SubsystemMask::COMMS),
-                        )
-                    }
-                    Err(_) => (true, true),
-                };
-
-            let posture_state = self
-                .ecs
-                .get::<&PostureComponent>(handle)
-                .map(|p| p.posture)
-                .unwrap_or(PostureState::Combat);
-            let stealth_mult = if posture_state == PostureState::Stealth {
-                self.catalog
-                    .get_template_by_hash(&identity.template_hash)
-                    .and_then(|t| t.components().posture())
-                    .map_or(1.0, |p| p.stealth_signature_mult())
-            } else {
-                1.0
-            };
-
-            let (emcon_level, obs_jamming, can_upload_to_faction, has_active_comms_tx) =
-                match self.ecs.get::<&CommsRuntimeComponent>(handle) {
-                    Ok(comms) => {
-                        let upload_ok = comms.is_c2_anchor || comms.link_state != LinkState::Lost;
-                        let active_tx = comms_power_intact
-                            && !comms.spec.bearers().is_empty()
-                            && matches!(comms.emcon_level, EmconLevel::Charlie | EmconLevel::Delta);
-                        (
-                            comms.emcon_level,
-                            comms.effective_jamming_ratio(),
-                            upload_ok,
-                            active_tx,
-                        )
-                    }
-                    // Un-commsed fixed sensors (e.g. wired static EW radar) upload directly.
-                    Err(_) => (EmconLevel::Delta, 0.0, true, false),
-                };
-
-            let sensors = self
-                .ecs
-                .get::<&SensorMountSet>(handle)
-                .map(|s| s.sensors.clone())
-                .unwrap_or_default();
-            let has_active_radar = sensor_power_intact
-                && matches!(emcon_level, EmconLevel::Charlie | EmconLevel::Delta)
-                && sensors
-                    .iter()
-                    .any(|s| s.active_emitter() || s.domain() == SensorDomain::ActiveRadar);
-
-            let (base_rcs, base_eo, base_ac, base_em, decoy) =
-                match self.ecs.get::<&SignaturesComponent>(handle) {
-                    Ok(s) => {
-                        let d = s.spec.decoy_emitter().and_then(|dec| {
-                            if posture_state == PostureState::Stealth
-                                || emcon_level == EmconLevel::Alpha
-                            {
-                                None
-                            } else {
-                                Some((
-                                    dec.spoofed_rcs_m2(),
-                                    dec.spoofed_em_emission(),
-                                    dec.spoofed_function_code().clone(),
-                                ))
-                            }
-                        });
-                        (
-                            s.spec.radar_cross_section_m2(),
-                            s.spec.electro_optical_ir_sig(),
-                            s.spec.acoustic_sig(),
-                            s.spec.em_passive_emission(),
-                            d,
-                        )
-                    }
-                    Err(_) => (0.0, 0.0, 0.0, 0.0, None),
-                };
-
-            let decoy_rcs = decoy.as_ref().map_or(0.0, |(r, _, _)| *r);
-            let decoy_em = decoy.as_ref().map_or(0.0, |(_, e, _)| *e);
-
-            // Emission Exposure Symmetry (`INFO_WAR_AND_COMMS.md §2.1, §4.1`):
-            // Full EMCON_ALPHA silences all electromagnetic emissions; Charlie/Delta expose radar & comms.
-            let effective_em = match emcon_level {
-                EmconLevel::Alpha => 0.0,
-                EmconLevel::Bravo => base_em * stealth_mult,
-                EmconLevel::Charlie => {
-                    base_em * stealth_mult
-                        + decoy_em * 0.5
-                        + if has_active_comms_tx { 0.25 } else { 0.0 }
-                        + if has_active_radar { 0.75 } else { 0.0 }
-                }
-                EmconLevel::Delta => {
-                    base_em * stealth_mult
-                        + decoy_em
-                        + if has_active_comms_tx { 0.85 } else { 0.0 }
-                        + if has_active_radar { 2.50 } else { 0.0 }
-                }
-            };
-
-            let snap_idx = snapshots.len();
-            eid_to_snap_idx.insert(entity_id, snap_idx);
-            snapshots.push(SpatialTargetSnapshot {
+            if let Some(snap) = self.build_spatial_target_snapshot(
                 entity_id,
-                faction_id: identity.faction_id,
-                zone,
-                transform: tf.transform,
-                vel_ecef,
-                is_submerged,
-                is_strictly_underwater,
-                vis_factor: env_sample.visibility_factor,
-                effective_rcs: base_rcs * stealth_mult + decoy_rcs,
-                effective_eo: base_eo * stealth_mult,
-                effective_ac: base_ac * stealth_mult,
-                effective_em,
-                decoy,
-                sensors,
-                sensor_power_intact,
-                emcon_level,
-                obs_jamming,
-                can_upload_to_faction,
-            });
+                handle,
+                sim_time_sec,
+                &mut missing_dem_tiles,
+            )? {
+                let snap_idx = snapshots.len();
+                eid_to_snap_idx.insert(entity_id, snap_idx);
+                snapshots.push(snap);
+            }
         }
 
         // 2. Run multi-modal detection queries keyed deterministically by `(FactionId, target_eid)`.
@@ -578,99 +860,28 @@ impl SimWorld {
                         continue;
                     };
                     let tgt = &snapshots[tgt_idx];
-                    if tgt.faction_id == obs.faction_id {
-                        continue;
-                    }
-
-                    let (raw_sig, medium_scale) = match sensor.domain() {
-                        SensorDomain::ActiveRadar => {
-                            if tgt.is_strictly_underwater {
-                                continue;
-                            }
-                            (tgt.effective_rcs, active_emcon_scale * radar_jam_scale)
-                        }
-                        SensorDomain::PassiveEsm => {
-                            if tgt.is_strictly_underwater {
-                                continue;
-                            }
-                            (tgt.effective_em, 1.0)
-                        }
-                        SensorDomain::ElectroOpticalIr => {
-                            if obs.is_strictly_underwater != tgt.is_strictly_underwater {
-                                continue;
-                            }
-                            let vis = ((obs.vis_factor as f64) * (tgt.vis_factor as f64))
-                                .max(0.0)
-                                .sqrt();
-                            let water_scale = if obs.is_strictly_underwater { 0.05 } else { 1.0 };
-                            (tgt.effective_eo, vis * water_scale)
-                        }
-                        SensorDomain::Acoustic => {
-                            if obs.is_submerged {
-                                if !tgt.is_submerged {
-                                    continue;
-                                }
-                            } else if tgt.is_strictly_underwater {
-                                continue;
-                            }
-                            (tgt.effective_ac, 1.0)
-                        }
-                    };
-
-                    if raw_sig < sensor.min_detectable_sig() || medium_scale <= 0.0 {
-                        continue;
-                    }
-
-                    let sig_gain =
-                        ((raw_sig / (4.0 * sensor.min_detectable_sig())) as f64)
-                            .clamp(0.0, 1.0)
-                            .sqrt();
-                    let eff_range_m = (sensor.max_range_m() as f64) * sig_gain * medium_scale;
-                    if eff_range_m <= 1.0 {
-                        continue;
-                    }
-
-                    let tgt_pos = tgt.transform.pos_ecef();
-                    let delta = tgt_pos.as_dvec3() - obs_pos.as_dvec3();
-                    let dist_sq = delta.length_squared();
-                    if dist_sq > eff_range_m * eff_range_m {
-                        continue;
-                    }
-                    if !within_fov_cone(obs.transform.ori_quat(), delta, sensor.fov_rad()) {
-                        continue;
-                    }
-
-                    let los = self.env.query_los(
-                        obs.zone,
-                        obs_pos,
-                        tgt.zone,
-                        tgt_pos,
+                    if let Some((uncertainty, conf, range_frac)) = self.evaluate_single_sensor_hit(
+                        obs,
+                        sensor,
+                        tgt,
+                        active_emcon_scale,
+                        radar_jam_scale,
                         sim_time_sec,
-                    )?;
-                    if let Some(tile) = los.first_missing_tile {
-                        missing_dem_tiles.insert(tile);
+                        &mut missing_dem_tiles,
+                    )? {
+                        faction_contacts
+                            .entry(obs.faction_id)
+                            .or_default()
+                            .entry(tgt.entity_id)
+                            .or_insert_with(FusedContact::new)
+                            .push_hit(
+                                obs.entity_id,
+                                sensor.domain(),
+                                conf,
+                                uncertainty,
+                                range_frac,
+                            );
                     }
-                    if !los.clear {
-                        continue;
-                    }
-
-                    let dist_m = dist_sq.sqrt();
-                    let bearing_rad = tangent_bearing_rad(obs_pos, tgt_pos).unwrap_or(0.0);
-                    let (uncertainty, conf) = single_sensor_uncertainty_and_conf(
-                        sensor.domain(),
-                        dist_m,
-                        eff_range_m,
-                        tgt_pos,
-                        bearing_rad,
-                    );
-                    let range_frac = (dist_m / eff_range_m) as f32;
-
-                    faction_contacts
-                        .entry(obs.faction_id)
-                        .or_default()
-                        .entry(tgt.entity_id)
-                        .or_insert_with(FusedContact::new)
-                        .push_hit(obs.entity_id, sensor.domain(), conf, uncertainty, range_frac);
                 }
             }
         }

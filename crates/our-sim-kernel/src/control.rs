@@ -86,6 +86,27 @@ pub(crate) enum QueuedSlotCommand {
         slot_id: Identifier,
         use_onboard_ai: bool,
     },
+    AcquireOnboardAi {
+        target_entity_id: EntityId,
+        slot_id: Identifier,
+        holder_session_id: u64,
+    },
+    ReleaseOnboardAi {
+        target_entity_id: EntityId,
+        slot_id: Identifier,
+        lease_token: u64,
+    },
+    OnboardAiHeartbeat {
+        target_entity_id: EntityId,
+        slot_id: Identifier,
+        lease_token: u64,
+    },
+    OnboardAiControlInput {
+        target_entity_id: EntityId,
+        slot_id: Identifier,
+        lease_token: u64,
+        intent: MotionIntent,
+    },
 }
 
 pub(crate) struct Stage3Outcome {
@@ -132,36 +153,68 @@ impl SimWorld {
             let mut needs_stabilize = false;
             if let Ok(mut slot_set) = self.ecs.get::<&mut ControlSlotSet>(handle) {
                 for slot in slot_set.slots.values_mut() {
-                    let Some(lease) = slot.active_lease else {
-                        continue;
-                    };
-                    let fallback_reason = if embarked {
-                        Some(ControlFallbackReason::EntityEmbarked)
-                    } else if !link_alive {
-                        Some(ControlFallbackReason::CommsLost)
-                    } else if tick.saturating_sub(lease.last_heartbeat_tick) > timeout_ticks {
-                        Some(ControlFallbackReason::LeaseTimeout)
-                    } else {
-                        None
-                    };
+                    if let Some(lease) = slot.active_lease {
+                        let fallback_reason = if embarked {
+                            Some(ControlFallbackReason::EntityEmbarked)
+                        } else if !link_alive {
+                            Some(ControlFallbackReason::CommsLost)
+                        } else if tick.saturating_sub(lease.last_heartbeat_tick) > timeout_ticks {
+                            Some(ControlFallbackReason::LeaseTimeout)
+                        } else {
+                            None
+                        };
 
-                    if let Some(reason) = fallback_reason {
-                        let fallback_mode = slot.default_local_mode();
-                        slot.active_lease = None;
-                        slot.standby_operator_session_id = None;
-                        slot.active_mode = fallback_mode;
-                        needs_stabilize |= slot.drives_kinematics;
-                        events.push((
-                            SyncTier::Tactical,
-                            EventSourceKind::Rule,
-                            FactPayload::ControlLeaseFallback {
-                                entity_id,
-                                slot_id: slot.slot_id.clone(),
-                                revoked_token: lease.lease_token,
-                                reason,
-                                fallback_mode,
-                            },
-                        ));
+                        if let Some(reason) = fallback_reason {
+                            let fallback_mode = slot.default_local_mode();
+                            slot.active_lease = None;
+                            slot.standby_operator_session_id = None;
+                            slot.active_mode = fallback_mode;
+                            needs_stabilize |= slot.drives_kinematics;
+                            events.push((
+                                SyncTier::Tactical,
+                                EventSourceKind::Rule,
+                                FactPayload::ControlLeaseFallback {
+                                    entity_id,
+                                    slot_id: slot.slot_id.clone(),
+                                    revoked_token: lease.lease_token,
+                                    reason,
+                                    fallback_mode,
+                                },
+                            ));
+                        }
+                    }
+
+                    // External front-line `OnboardAI` watchdog (`1.4b.0`): completely immune to
+                    // remote C2 `LinkState::Lost`, revoked ONLY on embarkation or heartbeat stall,
+                    // degrading local slot control from `OnboardAI -> ScriptedBot` (`DYNAMIC_ARCHITECTURE.md §3.1`).
+                    if let Some(ob_lease) = slot.onboard_ai_lease {
+                        let ob_reason = if embarked {
+                            Some(ControlFallbackReason::EntityEmbarked)
+                        } else if tick.saturating_sub(ob_lease.last_heartbeat_tick) > timeout_ticks
+                        {
+                            Some(ControlFallbackReason::LeaseTimeout)
+                        } else {
+                            None
+                        };
+
+                        if let Some(reason) = ob_reason {
+                            slot.onboard_ai_lease = None;
+                            if slot.active_lease.is_none() {
+                                slot.active_mode = ActiveControlMode::ScriptedBot;
+                                needs_stabilize |= slot.drives_kinematics;
+                            }
+                            events.push((
+                                SyncTier::Tactical,
+                                EventSourceKind::Rule,
+                                FactPayload::ControlLeaseFallback {
+                                    entity_id,
+                                    slot_id: slot.slot_id.clone(),
+                                    revoked_token: ob_lease.lease_token,
+                                    reason,
+                                    fallback_mode: slot.active_mode,
+                                },
+                            ));
+                        }
                     }
                 }
             }
@@ -702,6 +755,386 @@ impl SimWorld {
                             new_mode,
                         },
                     ));
+                }
+
+                QueuedSlotCommand::AcquireOnboardAi {
+                    target_entity_id,
+                    slot_id,
+                    holder_session_id,
+                } => {
+                    let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::EntityNotFound,
+                            &mut rejected_commands,
+                            &mut events,
+                        );
+                        continue;
+                    };
+                    if self.ecs.get::<&EmbarkedInComponent>(handle).is_ok() {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::EntityEmbarked,
+                            &mut rejected_commands,
+                            &mut events,
+                        );
+                        continue;
+                    }
+                    // A single onboard edge-compute process cannot inhabit two separate physical platforms.
+                    if let Some(bound_eid) = self.onboard_bound_entity_for_session(holder_session_id)
+                    {
+                        if bound_eid != target_entity_id {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::SlotAlreadyLocked,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        }
+                    }
+
+                    {
+                        let Ok(slot_set) = self.ecs.get::<&ControlSlotSet>(handle) else {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::ControlSlotNotFound,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        };
+                        let Some(slot) = slot_set.slots.get(&slot_id) else {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::ControlSlotNotFound,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        };
+                        if slot.onboard_ai_id.is_none() {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::OnboardAiNotConfigured,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        }
+                        if slot.onboard_ai_lease.is_some() {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::SlotAlreadyLocked,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        }
+                    }
+
+                    let lease_token = self.allocate_lease_token()?;
+                    let mut resulting_mode = ActiveControlMode::OnboardAI;
+                    if let Ok(mut slot_set) = self.ecs.get::<&mut ControlSlotSet>(handle) {
+                        if let Some(slot) = slot_set.slots.get_mut(&slot_id) {
+                            slot.onboard_ai_lease = Some(ControlLease {
+                                lease_token,
+                                holder_session_id,
+                                acquired_tick: tick,
+                                last_heartbeat_tick: tick,
+                            });
+                            if slot.active_lease.is_none() {
+                                slot.active_mode = ActiveControlMode::OnboardAI;
+                            }
+                            resulting_mode = slot.active_mode;
+                        }
+                    }
+                    applied_commands += 1;
+                    events.push((
+                        SyncTier::Tactical,
+                        EventSourceKind::Agent,
+                        FactPayload::ControlLeaseAcquired {
+                            entity_id: target_entity_id,
+                            slot_id,
+                            holder_session_id,
+                            active_mode: resulting_mode,
+                            lease_token,
+                            preempted_operator: false,
+                        },
+                    ));
+                }
+
+                QueuedSlotCommand::ReleaseOnboardAi {
+                    target_entity_id,
+                    slot_id,
+                    lease_token,
+                } => {
+                    let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::EntityNotFound,
+                            &mut rejected_commands,
+                            &mut events,
+                        );
+                        continue;
+                    };
+                    let (new_mode, should_stabilize) = {
+                        let Ok(mut slot_set) = self.ecs.get::<&mut ControlSlotSet>(handle) else {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::ControlSlotNotFound,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        };
+                        let Some(slot) = slot_set.slots.get_mut(&slot_id) else {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::ControlSlotNotFound,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        };
+                        if slot.onboard_ai_lease.map(|l| l.lease_token) != Some(lease_token) {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::InvalidOrExpiredLease,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        }
+                        slot.onboard_ai_lease = None;
+                        let mut stab = false;
+                        if slot.active_lease.is_none() {
+                            slot.active_mode = ActiveControlMode::ScriptedBot;
+                            stab = slot.drives_kinematics;
+                        }
+                        (slot.active_mode, stab)
+                    };
+
+                    if should_stabilize {
+                        stabilize_fallback_intent(&mut self.ecs, handle);
+                    }
+                    applied_commands += 1;
+                    events.push((
+                        SyncTier::Tactical,
+                        EventSourceKind::Agent,
+                        FactPayload::ControlLeaseReleased {
+                            entity_id: target_entity_id,
+                            slot_id,
+                            released_token: lease_token,
+                            new_mode,
+                            restored_lease_token: None,
+                        },
+                    ));
+                }
+
+                QueuedSlotCommand::OnboardAiHeartbeat {
+                    target_entity_id,
+                    slot_id,
+                    lease_token,
+                } => {
+                    let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::EntityNotFound,
+                            &mut rejected_commands,
+                            &mut events,
+                        );
+                        continue;
+                    };
+                    let Ok(mut slot_set) = self.ecs.get::<&mut ControlSlotSet>(handle) else {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::ControlSlotNotFound,
+                            &mut rejected_commands,
+                            &mut events,
+                        );
+                        continue;
+                    };
+                    let Some(slot) = slot_set.slots.get_mut(&slot_id) else {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::ControlSlotNotFound,
+                            &mut rejected_commands,
+                            &mut events,
+                        );
+                        continue;
+                    };
+                    match &mut slot.onboard_ai_lease {
+                        Some(lease) if lease.lease_token == lease_token => {
+                            lease.last_heartbeat_tick = tick;
+                            applied_commands += 1;
+                        }
+                        _ => {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::InvalidOrExpiredLease,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                        }
+                    }
+                }
+
+                QueuedSlotCommand::OnboardAiControlInput {
+                    target_entity_id,
+                    slot_id,
+                    lease_token,
+                    intent,
+                } => {
+                    let Some(&handle) = self.ordered_entities.get(&target_entity_id) else {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::EntityNotFound,
+                            &mut rejected_commands,
+                            &mut events,
+                        );
+                        continue;
+                    };
+                    if self.ecs.get::<&EmbarkedInComponent>(handle).is_ok() {
+                        push_command_rejection(
+                            client_seq,
+                            source_entity_id,
+                            target_entity_id,
+                            CommandRejectReason::EntityEmbarked,
+                            &mut rejected_commands,
+                            &mut events,
+                        );
+                        continue;
+                    }
+
+                    {
+                        let Ok(mut slot_set) = self.ecs.get::<&mut ControlSlotSet>(handle) else {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::ControlSlotNotFound,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        };
+                        let Some(slot) = slot_set.slots.get_mut(&slot_id) else {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::ControlSlotNotFound,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        };
+                        let Some(ob_lease) = &mut slot.onboard_ai_lease else {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::InvalidOrExpiredLease,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        };
+                        if ob_lease.lease_token != lease_token {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::InvalidOrExpiredLease,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        }
+                        // Keep hot-standby heartbeat alive even while a remote operator holds `active_lease`.
+                        ob_lease.last_heartbeat_tick = tick;
+                        if slot.active_mode != ActiveControlMode::OnboardAI {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::SlotAlreadyLocked,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        }
+                        if !slot.drives_kinematics {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::NotKinematic,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                            continue;
+                        }
+                    }
+
+                    match self.ecs.get::<&mut KinematicsStateComponent>(handle) {
+                        Ok(mut kin) => {
+                            kin.intent = intent;
+                            applied_commands += 1;
+                            events.push((
+                                SyncTier::Unit,
+                                EventSourceKind::Agent,
+                                FactPayload::MotionIntentApplied {
+                                    source_entity_id,
+                                    target_entity_id,
+                                    client_seq,
+                                },
+                            ));
+                        }
+                        Err(_) => {
+                            push_command_rejection(
+                                client_seq,
+                                source_entity_id,
+                                target_entity_id,
+                                CommandRejectReason::NotKinematic,
+                                &mut rejected_commands,
+                                &mut events,
+                            );
+                        }
+                    }
                 }
             }
         }

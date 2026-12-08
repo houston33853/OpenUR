@@ -8,8 +8,7 @@ use proptest::prelude::*;
 use our_schema::{EchelonLevel, EmconLevel, FactionId, Identifier, OrgId, PostureState};
 use our_sim_kernel::{
     ActiveControlMode, EffectAimTarget, EventSourceKind, FactEvent, FactPayload, ImpactZone,
-    InfoKind, KernelCommand, LinkState, ProjectedTrackObservation, RemoteControlKind, SyncTier,
-    TaskVerb,
+    InfoKind, KernelCommand, LinkState, ProjectedTrackObservation, SyncTier, TaskVerb,
 };
 use our_spatial::{EcefPos, SpaceZoneId, TransformEcef};
 
@@ -19,7 +18,8 @@ use our_session_net::state_frame::{
     STATE_FRAME_HEADER_BYTES, STATE_FRAME_MAGIC_BYTES, STATE_FRAME_RECORD_BYTES,
 };
 use our_session_net::wire::{
-    decode_command_envelope, fact_event_from_pb, fact_event_to_pb, pb, DecodedWireCommand,
+    decode_command_envelope, fact_event_from_pb, fact_event_to_pb, pb, ClientSessionRole,
+    DecodedWireCommand,
 };
 
 #[test]
@@ -269,9 +269,28 @@ fn command_envelope_and_fact_event_wire_roundtrip() {
             target_tick: 100,
             payload: Some(payload),
         };
-        let decoded = decode_command_envelope(&env, 7, RemoteControlKind::HumanRemote).unwrap();
+        let decoded = decode_command_envelope(&env, 7, ClientSessionRole::HumanRemote).unwrap();
         assert_eq!(decoded, DecodedWireCommand::Kernel(vec![expected_cmd]));
     }
+
+    let ob_acquire = pb::CommandEnvelope {
+        client_seq: 99,
+        target_tick: 100,
+        payload: Some(pb::command_envelope::Payload::AcquireLease(
+            pb::AcquireLeaseReq {
+                entity_id: 10,
+                slot_id: "main".to_owned(),
+            },
+        )),
+    };
+    assert_eq!(
+        decode_command_envelope(&ob_acquire, 7, ClientSessionRole::OnboardAi).unwrap(),
+        DecodedWireCommand::Kernel(vec![KernelCommand::AcquireOnboardAiLease {
+            target_entity_id: 10,
+            slot_id: Identifier::try_new("main").unwrap(),
+            holder_session_id: 7,
+        }])
+    );
 
     let fact = FactEvent {
         tick: 55,

@@ -11,6 +11,7 @@ use our_spatial::{
     ellipsoid_normal_ecef, EcefPos, EntityId, MobilityDomain, MotionIntent,
 };
 
+use crate::c2_transit::C2CommandClass;
 use crate::components::{
     ActiveControlMode, CommsRuntimeComponent, ControlSlotSet, EmbarkedInComponent,
     IdentityComponent, IntegrityComponent, KinematicsStateComponent, LinkState, PostureComponent,
@@ -70,11 +71,13 @@ impl SimWorld {
         }
     }
 
-    /// Apply Stage 1 `KernelCommand::MissionTask` across explicit `entity_ids` and `OrgHierarchy`
-    /// subtrees (`org_ids`), assigning `TaskOrderComponent`, `RoEPolicy`, and target `PostureState`.
+    /// Resolve `MissionTask` targets and route each target through `evaluate_c2_downlink`:
+    /// immediate `0`-delay targets execute in `Stage 1`, disconnected targets reject with
+    /// `CommsLinkLost`, and high-RTT links enqueue per-entity in-flight delivery.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_mission_task(
         &mut self,
+        tick: u64,
         client_seq: u64,
         source_entity_id: EntityId,
         entity_ids: Vec<EntityId>,
@@ -171,80 +174,173 @@ impl SimWorld {
                 continue;
             }
 
-            let order_id = self.allocate_order_id()?;
-            let template_hash = {
-                let mut id_comp = self.ecs.get::<&mut IdentityComponent>(handle).map_err(|_| {
-                    KernelError::CorruptEntityState {
-                        entity_id: target_eid,
-                        reason: "missing mandatory IdentityComponent in MissionTask",
-                    }
-                })?;
-                if let Some(roe) = roe_policy {
-                    id_comp.roe = roe;
+            match self.evaluate_c2_downlink(target_eid, C2CommandClass::TacticalDownlink) {
+                Ok((0, _)) => {
+                    self.execute_single_mission_task(
+                        target_eid,
+                        verb,
+                        target_posture,
+                        &waypoints_ecef,
+                        zone_radius_m,
+                        target_speed_mps,
+                        roe_policy,
+                        designated_track_or_entity_id,
+                        client_seq,
+                        source_entity_id,
+                        applied_commands,
+                        rejected_commands,
+                        pending_events,
+                    )?;
                 }
-                id_comp.template_hash
-            };
-
-            if let Ok(mut post) = self.ecs.get::<&mut PostureComponent>(handle) {
-                if post.posture != target_posture {
-                    let prev = post.posture;
-                    let deploy_ticks = if target_posture == PostureState::Deploying {
-                        self.catalog
-                            .get_template_by_hash(&template_hash)
-                            .and_then(|t| t.components().posture())
-                            .map_or(0, |p| p.deploy_transition_ticks())
-                    } else {
-                        0
-                    };
-                    post.posture = target_posture;
-                    post.deploy_remaining_ticks = deploy_ticks;
-                    pending_events.push((
-                        SyncTier::Tactical,
-                        EventSourceKind::Player,
-                        FactPayload::PostureChanged {
-                            entity_id: target_eid,
-                            previous: prev,
-                            current: target_posture,
-                            deploy_remaining_ticks: deploy_ticks,
+                Ok((delay_ticks, one_way_ms)) => {
+                    self.enqueue_in_flight_c2_command(
+                        tick,
+                        delay_ticks,
+                        one_way_ms,
+                        client_seq,
+                        source_entity_id,
+                        target_eid,
+                        crate::pipeline::KernelCommand::MissionTask {
+                            entity_ids: vec![target_eid],
+                            org_ids: Vec::new(),
+                            verb,
+                            target_posture,
+                            waypoints_ecef: waypoints_ecef.clone(),
+                            zone_radius_m,
+                            target_speed_mps,
+                            roe_policy,
+                            designated_track_or_entity_id,
                         },
-                    ));
+                        pending_events,
+                    )?;
+                }
+                Err(reason) => {
+                    push_command_rejection(
+                        client_seq,
+                        source_entity_id,
+                        target_eid,
+                        reason,
+                        rejected_commands,
+                        pending_events,
+                    );
                 }
             }
+        }
 
-            let (designated_track_id, designated_target_entity_id) = match verb {
-                TaskVerb::Escort => (None, designated_track_or_entity_id),
-                TaskVerb::EngageStrike | TaskVerb::JamSuppress => {
-                    (designated_track_or_entity_id, None)
+        Ok(())
+    }
+
+    /// Single Canonical Entry executing one `TaskOrderComponent` update once delivered to `target_eid`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_single_mission_task(
+        &mut self,
+        target_eid: EntityId,
+        verb: TaskVerb,
+        target_posture: PostureState,
+        waypoints_ecef: &[EcefPos],
+        zone_radius_m: f64,
+        target_speed_mps: f32,
+        roe_policy: Option<RoEPolicy>,
+        designated_track_or_entity_id: Option<u64>,
+        client_seq: u64,
+        source_entity_id: EntityId,
+        applied_commands: &mut usize,
+        rejected_commands: &mut Vec<RejectedCommand>,
+        pending_events: &mut Vec<(SyncTier, EventSourceKind, FactPayload)>,
+    ) -> Result<(), KernelError> {
+        let Some(&handle) = self.ordered_entities.get(&target_eid) else {
+            push_command_rejection(
+                client_seq,
+                source_entity_id,
+                target_eid,
+                CommandRejectReason::EntityNotFound,
+                rejected_commands,
+                pending_events,
+            );
+            return Ok(());
+        };
+        if self.ecs.get::<&EmbarkedInComponent>(handle).is_ok() {
+            push_command_rejection(
+                client_seq,
+                source_entity_id,
+                target_eid,
+                CommandRejectReason::EntityEmbarked,
+                rejected_commands,
+                pending_events,
+            );
+            return Ok(());
+        }
+
+        let order_id = self.allocate_order_id()?;
+        let template_hash = {
+            let mut id_comp = self.ecs.get::<&mut IdentityComponent>(handle).map_err(|_| {
+                KernelError::CorruptEntityState {
+                    entity_id: target_eid,
+                    reason: "missing mandatory IdentityComponent in MissionTask",
                 }
-                _ => (None, None),
-            };
+            })?;
+            if let Some(roe) = roe_policy {
+                id_comp.roe = roe;
+            }
+            id_comp.template_hash
+        };
 
-            let order = TaskOrderComponent {
+        if let Ok(mut post) = self.ecs.get::<&mut PostureComponent>(handle) {
+            if post.posture != target_posture {
+                let prev = post.posture;
+                let deploy_ticks = if target_posture == PostureState::Deploying {
+                    self.catalog
+                        .get_template_by_hash(&template_hash)
+                        .and_then(|t| t.components().posture())
+                        .map_or(0, |p| p.deploy_transition_ticks())
+                } else {
+                    0
+                };
+                post.posture = target_posture;
+                post.deploy_remaining_ticks = deploy_ticks;
+                pending_events.push((
+                    SyncTier::Tactical,
+                    EventSourceKind::Player,
+                    FactPayload::PostureChanged {
+                        entity_id: target_eid,
+                        previous: prev,
+                        current: target_posture,
+                        deploy_remaining_ticks: deploy_ticks,
+                    },
+                ));
+            }
+        }
+
+        let (designated_track_id, designated_target_entity_id) = match verb {
+            TaskVerb::Escort => (None, designated_track_or_entity_id),
+            TaskVerb::EngageStrike | TaskVerb::JamSuppress => (designated_track_or_entity_id, None),
+            _ => (None, None),
+        };
+
+        let order = TaskOrderComponent {
+            order_id,
+            verb,
+            target_posture,
+            waypoints_ecef: waypoints_ecef.to_vec(),
+            current_waypoint_idx: 0,
+            zone_radius_m,
+            target_speed_mps,
+            designated_track_id,
+            designated_target_entity_id,
+        };
+        let _ = self.ecs.insert_one(handle, order);
+
+        *applied_commands += 1;
+        pending_events.push((
+            SyncTier::Operational,
+            EventSourceKind::Player,
+            FactPayload::MissionOrderAssigned {
+                entity_id: target_eid,
                 order_id,
                 verb,
                 target_posture,
-                waypoints_ecef: waypoints_ecef.clone(),
-                current_waypoint_idx: 0,
-                zone_radius_m,
-                target_speed_mps,
-                designated_track_id,
-                designated_target_entity_id,
-            };
-            let _ = self.ecs.insert_one(handle, order);
-
-            *applied_commands += 1;
-            pending_events.push((
-                SyncTier::Operational,
-                EventSourceKind::Player,
-                FactPayload::MissionOrderAssigned {
-                    entity_id: target_eid,
-                    order_id,
-                    verb,
-                    target_posture,
-                },
-            ));
-        }
-
+            },
+        ));
         Ok(())
     }
 
@@ -483,17 +579,19 @@ impl SimWorld {
                 continue;
             }
 
-            // Do not override active remote kinematic leases (`HumanRemote` / `SimulatedOperatorAI`).
-            let remotely_driven = self.ecs.get::<&ControlSlotSet>(handle).is_ok_and(|slots| {
+            // Do not override active remote kinematic leases (`HumanRemote` / `SimulatedOperatorAI`)
+            // or an actively bound external `OnboardAI` session (`1.4b.0`).
+            let externally_driven = self.ecs.get::<&ControlSlotSet>(handle).is_ok_and(|slots| {
                 slots.slots.values().any(|s| {
                     s.drives_kinematics
-                        && matches!(
+                        && (matches!(
                             s.active_mode,
                             ActiveControlMode::HumanRemote | ActiveControlMode::SimulatedOperatorAI
-                        )
+                        ) || (s.active_mode == ActiveControlMode::OnboardAI
+                            && s.onboard_ai_lease.is_some()))
                 })
             });
-            if remotely_driven {
+            if externally_driven {
                 continue;
             }
 
@@ -522,7 +620,11 @@ impl SimWorld {
                 }
                 if let Some(escort_eid) = order.designated_target_entity_id {
                     if let Some(&escort_h) = self.ordered_entities.get(&escort_eid) {
-                        if self.ecs.get::<&EmbarkedInComponent>(escort_h).is_err() {
+                        let same_faction = self
+                            .ecs
+                            .get::<&IdentityComponent>(escort_h)
+                            .is_ok_and(|id| id.faction_id == faction_id);
+                        if same_faction && self.ecs.get::<&EmbarkedInComponent>(escort_h).is_err() {
                             if let Ok(escort_tf) = self.ecs.get::<&TransformComponent>(escort_h) {
                                 return Some((Some(escort_tf.transform.pos_ecef()), order.target_speed_mps));
                             }

@@ -50,7 +50,9 @@
 | **ComponentBundle** | **組件配置包** | 實體模板掛載的原子能力集合（機動、完好度、姿態、感測、通信、作用器、資源池、控制槽、母艦艙）。 |
 | **SubsystemMask** | **分系統完好度掩碼** | 正交位掩碼：`MOBILITY`（機動）、`SENSOR`（感知）、`COMMS`（通信）、`EFFECTOR`（作用器）、`POWER`（供能），取代單一血條一刀切。 |
 | **ResourcePool** | **通用資源池** | 抽象表達燃油、電池電量（kWh）、彈藥基數或補給物資的存量、上限與再生速率。 |
-| **ProvenanceKind** (`RealData / EstimatedParam / FictionalParam`) | **數據溯源類別** | 強制標註參數來源為「公開實測數據」、「公開推算參數」或「虛構教學參數」，嚴守合規邊界。 |
+| **ProvenanceKind** (`RealData / FictionalParam / ModelPredicted`) | **數據溯源類別** | 強制標註參數來源為「公開實測數據」、「虛構教學參數」或「模型推測/推算結果」，嚴守合規邊界。 |
+| **ScenarioTriggerSpec** (`[[scenario_triggers]]`) | **想定級劇本事件觸發器** | 聲明式時間/空間越界/戰損/斷鏈條件驅動的確定性劇本事件（複用 `Stage 1` 原語執行並納入 `WorldSnapshot`）。 |
+| **Clean-Room Scenario Import** (`our-scenario-import` / `our-acmi`) | **潔淨室開放想定轉換與遙測互通** | 僅針對用戶本地自有版權開放格式想定與 Tacview `.acmi` 軌跡的單向語義轉換工具（輸出 `ConversionAuditReport`，物理隔離一切商業專有數據庫）。 |
 
 ---
 
@@ -86,6 +88,8 @@
 | **TaskVerb** | **戰術任務動詞** | 指揮官免微操意圖指令：`MoveWaypoints`（航路機動）、`PatrolCap`（戰鬥巡邏）、`ReconZone`（區域偵察）、`RelayOrbit`（中繼盤旋）、`EngageStrike`（突擊打擊）、`JamSuppress`（伴隨壓制）、`DefendHold`（要地固守）、`Escort`（伴隨護航）、`ReturnToBase`（返航歸建）。 |
 | **ROE** (`Rules of Engagement`) | **交戰規則** | 開火授權門檻：`WeaponsHold`（禁止開火 / 自衛反擊）、`WeaponsTight`（確認敵性後方可開火）、`WeaponsFree`（對非友軍目標自由開火）。 |
 | **WRA** (`Weapon Release Authorization`) | **武器釋放授權矩陣** | 在 ROE 允許開火前提下，規定「對何種價值目標允許動用何種彈藥、最大射程比例與齊射發數」的火控經濟性條令。 |
+| **InFlightC2Command** (`in_flight_c2_commands`) | **在途指管下行命令佇列** | 按物理單程延遲排隊飛行中的指管命令；抵達拍若鏈路已被干擾或地形切斷，則投遞失敗並回報 `command_delivery_failed`（納入 `WorldSnapshot` 與 `state_hash`）。 |
+| **FriendlyTelemetryReport** (`last_c2_reports`) | **友軍上行態勢回報快照** | 後方指揮席位收到的友軍最後一次成功回傳態勢；失聯或靜默期間位置與血量凍結於此快照，並隨失聯時長擴大外推誤差圈。 |
 
 ---
 
@@ -140,3 +144,18 @@
 | **Alert-to-Action Drill-Down** (`Bookmark Stack`) | **警報下鑽—處置—書籤返回閉環** | 雙擊警報自動將當前宏觀視角壓入書籤棧（`ViewBookmark`），飛掠鎖定前線告警單體接管處置，完成後一鍵彈棧返回原指揮高度。 |
 | **Director Intervention** | **演練導演干預** | 持 `DIRECTING` 權限席位在運行期動態增減兵力、注入電磁干擾或故障，全程寫入獨立審計事件。 |
 | **IHL / ProtectedStatus** (`International Humanitarian Law`) | **國際人道法 / 受保護對象狀態** | 對醫療單位（`MedicalUnit`）、平民設施、文化遺產與人道救援力量強制標記，任何波及均觸發不可抹除的 `ihl_audit_alert` 違規審計記錄。 |
+
+---
+
+## 九、三維視口渲染、資產流送與聲明式 UI（3D Viewport, RHI, 3D Tiles & RmlUi）
+
+| 英文術語 / 代碼標識 | 標準繁中譯名 | 精確定義與架構邊界 |
+|---|---|---|
+| **RHI** (`Rendering Hardware Interface`, `Google Filament`) | **渲染硬體抽象層** | 由 `Filament` 承擔的跨平台底層圖形抽象（Linux / Windows / Android 原生走 **Vulkan**，macOS / iOS 原生走 **Metal**），上層 C++20 零 API 分叉；不同於在 Apple 平台上把 Vulkan 轉譯為 Metal 的 `MoltenVK`。 |
+| **matc** (`.mat` → `.filamat`) | **跨平台材質交叉編譯器** | 構建期將單一份平台無關 `.mat` 著色器源碼編譯為同時內嵌 **SPIR-V (Vulkan)**、**MSL (Metal)** 與 **GLSL (OpenGL)** 的統一 `.filamat` 二進位產物。 |
+| **OGC 3D Tiles 1.1 / SSE** (`Screen-Space Error`) | **OGC 三維瓦片標準 / 螢幕空間誤差** | 行星級階層細節（HLOD）地形/建築瓦片標準；`maximumScreenSpaceError` 控制節點細分粒度與 GPU 瓦片預算。 |
+| **Centroid Rebasing & Camera-Relative Transform** | **局部質心重定基與相機相對變換** | 工作線程在 `f64` 下減去圖元局部質心後存儲 `f32` 頂點，渲染幀前在 CPU 執行 `f64` 矩陣減去 `eye_ecef` 送 GPU，配合動態海拔 `[near_m, far_m]` 消除行星尺度抖動與深度閃爍。 |
+| **CSM** (`Cascaded Shadow Maps`) & **Hardware Instancing** | **級聯陰影貼圖與硬體實例化** | 依視錐距離切分多級陰影貼圖，配合按硬體 UBO 上限（`getMaxAutomaticInstances()`）分塊之 `InstanceBuffer` 批次繪製。 |
+| **RmlUi** (`.rml` / `.rcss` / `DataModel`) | **C++20 統一聲明式介面體系** | 以類 HTML 標記（`.rml`）、CSS 樣式（`.rcss`）與 C++ 雙向響應式綁定（`DataModelHandle`）承載 3D 視口全體 HUD、戰術工作台與診斷面板；徹底淘汰即時庫 `Dear ImGui` 雙庫並存。 |
+| **dp** (`Density-Independent Pixel`) vs **Drawable Pixel** | **密度無關像素 vs 實體繪製像素** | `.rcss` 佈局單位 `dp` 透過 `SetDensityIndependentPixelRatio()` 映射至 Retina / HiDPI 真實物理繪製解析度，保障字形銳利與跨 DPI 視覺尺寸一致。 |
+| **Vanilla Upstream Governance** | **上游依賴原生零改動準則** | 所有第三方依賴保持 100% 原生（不直接篡改緩存源碼），衝突以共享庫符號白名單（`our_cesium_tiles`）隔離，發現之美中不足統一沉澱於 [UPSTREAM_DEPENDENCIES.md](../UPSTREAM_DEPENDENCIES.md) 以回饋社區。 |

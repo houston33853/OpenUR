@@ -291,21 +291,46 @@ classDiagram
 
     class ControlSlot {
         +SlotId slot_id
-        +BotProfileId fallback_bot
-        +Option_AgentBinding onboard_ai
-        +Option_OperatorSession remote_op
+        +BotProfileId fallback_bot_id
+        +Option_Identifier onboard_ai_id
+        +bool allow_remote_takeover
+        +bool drives_kinematics
         +ActiveControlMode active_mode
-        +Option_LeaseToken lock_lease
+        +Option_ControlLease active_lease
+        +Option_u64 standby_operator_session_id
+        +Option_ControlLease onboard_ai_lease
     }
 
     class CommsNode {
         +LinkState link_state
+        +bool is_c2_anchor
         +bool is_relay_capable
         +u8 active_relay_hops
         +u32 rtt_ms
+        +bool downlink_rx_available
+        +u32 downlink_one_way_ms
         +u64 bandwidth_bps
-        +bool emcon_silent
+        +EmconLevel emcon_level
         +f32 gnss_drift_error_m
+    }
+
+    class InFlightC2Command {
+        +u64 arrival_tick
+        +u64 delivery_id
+        +u64 client_seq
+        +u64 source_entity_id
+        +u64 target_entity_id
+        +KernelCommand command
+    }
+
+    class FriendlyTelemetryReport {
+        +u64 entity_id
+        +FactionId faction_id
+        +u64 reported_tick
+        +Option_TransformECEF transform
+        +f32 overall_ratio
+        +Option_ActiveControlMode control_mode
+        +Option_PostureState posture
     }
 
     class TaskOrder {
@@ -338,10 +363,14 @@ classDiagram
     EntityHandle o-- ControlSlot : optional 0..N
     EntityHandle o-- CommsNode : optional
     EntityHandle o-- TaskOrder : optional executes
+    CommsNode ..> InFlightC2Command : gates_downlink
+    CommsNode ..> FriendlyTelemetryReport : gates_uplink
 ```
 
 - **組織與空間解耦**：`OrgNode` 不持有物理座標；其展現位置由下屬存活成員的 ECEF 質心動態聚合得出。
-- **控制降級不變量**：一旦 `CommsNode.link_state == Lost`（或被 `EM_JAMMING` 壓斷），`ControlSlot` 自動吊銷遠程 `LeaseToken`，確定性回退至 `onboard_ai`（無則回退 `fallback_bot`）。
+- **控制降級與雙 AI 物理隔離不變量**：
+  1. **遠程租約（`SimulatedOperatorAI` / `HumanRemote`）**：掛載於 `active_lease`，承受 C2 下行傳播延遲；一旦 `CommsNode.link_state == Lost`、進入母艦回收艙或心跳超時，自動吊銷遠程 `LeaseToken` 並回退至端側 `onboard_ai`（無則回退 `fallback_bot`）。
+  2. **外部機載綁定（`OnboardAI`）**：掛載於獨立 `onboard_ai_lease`，與遠程 `active_lease` 正交並存（遠程持鎖期間退居熱備，斷鏈瞬間無縫接手）；僅接收本機自身狀態（含慣導漂移感知位置）與本機感測器直瞄航跡，零遠程鏈路延遲且不受 `LinkState::Lost` / `EMCON_ALPHA` 影響；一旦外部機載進程心跳超時或斷連，立即吊銷機載 `LeaseToken` 並降級至 `ScriptedBot`（`fallback_bot`）。
 
 ---
 
@@ -441,27 +470,116 @@ classDiagram
     }
 
     class WorldSnapshot {
+        +u32 format_version
         +u64 tick
         +ContentHash state_hash
         +ContentHash scenario_hash
+        +bytes serialized_c2_transit
         +bytes serialized_ecs
+    }
+
+    class TickReport {
+        +u64 tick
+        +ContentHash state_hash
+        +List_KernelInputEnvelope committed_inputs
+        +List_FactEvent events
+        +List_CommandRejection rejections
     }
 
     class RollingReplayBuffer {
         +u32 snapshot_interval_ticks
         +Ring_WorldSnapshot checkpoints
         +Log_FactEvent event_stream
-        +Log_InputRecord input_stream
+        +Log_KernelInputEnvelope input_stream
+    }
+
+    class ScenarioTriggerSpec {
+        +Identifier trigger_id
+        +bool repeatable
+        +u32 cooldown_ticks
+        +ScenarioCondition condition
+        +List_ScenarioAction actions
     }
 
     RollingReplayBuffer *-- WorldSnapshot
     RollingReplayBuffer *-- FactEvent
+    TickReport *-- FactEvent
+    ScenarioTriggerSpec ..> FactEvent : emits_rule_events
 ```
+
+- **單步已提交輸入閉環（`TickReport.committed_inputs`）**：所有玩家指令、槽位租約操作與白方 `DirectorIntervention` 統一收斂為可序列化的 `KernelInputEnvelope`，在 `Stage 0` 定序後原樣記錄於當步 `TickReport.committed_inputs`，確保從任意前置 `WorldSnapshot(K)` 注入 `committed_inputs(K+1..=N)` 重演時，`state_hash` 與 `FactEvent` 序列 100% 逐位一致。
 
 - **確定性狀態雜湊計算規則（`state_hash`）**：
   - 所有集合按 `EntityId` / `VolumeId` / `OrgId` 升序遍歷；
   - 浮點數強制經確定性規範化（`-0.0` 歸一為 `+0.0`）後按小端 IEEE-754 位模式（`to_bits()`）餵入 SHA-256 / BLAKE3；
   - `PresentationTime`、`ReplayTime` 與客戶端鏡頭狀態**絕不進入 `state_hash`**。
+
+---
+
+### 3.6 3D 表現視口與聲明式 UI 靜態類模型（M6 `our-viewport`）
+
+第二期 `our-viewport` 嚴格透過「符號隔離邊界（`our_cesium_tiles`）+ 唯一 RHI 封裝（`FilamentContext`）+ 唯一聲明式 UI 橋（`RmlUiFilamentBridge`）」組織跨平台渲染對象模型：
+
+```mermaid
+classDiagram
+    class FilamentContext {
+        +BackendChoice active_backend
+        +create_windowed(handle, backend) FilamentContext
+        +create_headless(w, h, backend) FilamentContext
+        +load_material(filename) Material*
+        +render_views(views) bool
+        +render_and_capture_rgba8(views, w, h) CapturedFrameRgba8
+    }
+
+    class QualityPresetSpec {
+        +GraphicsQualityPreset preset
+        +u8 csm_cascades
+        +u32 shadow_map_size
+        +u8 msaa_samples
+        +bool taa_enabled
+        +bool ssao_use_gtao
+    }
+
+    class PlanetaryGlobeScene {
+        +PlanetaryCameraState camera_state
+        +PlanetarySunState sun_state
+        +GraphicsQualityPreset quality_preset
+        +tick_and_update(dt) TilesetFrameStats
+        +set_quality_preset(preset, flush) PresetSwitchMetrics
+        +view() View*
+    }
+
+    class CesiumTilesetBridge {
+        <<our_cesium_tiles SHARED Allowlist>>
+        +wgs84_geodetic_to_ecef(geodetic) EcefVec3
+        +wgs84_ecef_to_geodetic(ecef) Wgs84Geodetic
+        +update(frustum, callbacks) TilesetFrameStats
+    }
+
+    class RmlUiFilamentBridge {
+        +process_sdl_event(ev) bool
+        +create_data_model(name) DataModelConstructor
+        +load_and_show_document(rel_path) ElementDocument*
+        +update_and_render()
+        +clear_interaction_state()
+        +view() View*
+    }
+
+    class DiagnosticsModelController {
+        +f32 max_sse
+        +f32 sun_lon_deg
+        +f32 sun_lat_deg
+        +f32 sun_lux
+        +bind_to_bridge(hud, backend_name)
+        +sync_globe_telemetry(globe, cam, fps, ms)
+    }
+
+    FilamentContext <.. PlanetaryGlobeScene : renders_into_Engine
+    FilamentContext <.. RmlUiFilamentBridge : submits_ortho_View
+    PlanetaryGlobeScene *-- CesiumTilesetBridge : isolated_tileset_stream
+    PlanetaryGlobeScene ..> QualityPresetSpec : applies_CSM_and_AA
+    RmlUiFilamentBridge ..> DiagnosticsModelController : binds_DataModelHandle
+```
 
 ---
 
@@ -473,6 +591,6 @@ classDiagram
    - 高頻批量運動狀態（`StateFrame`）：固定頭部 + 小端緊湊定長實體/聚合簇記錄數組（CI 三語言黃金字節對拍）。
 3. **跨平台表現與本地化層（`crates/our-debug-2d/`、`viewport/`、`locales/`、`scenarios/`）**：
    - **第一期 2D 態勢沙盤（`crates/our-debug-2d/`）**：純 Rust `egui` 客戶端，分離無權威表現快照 `SandboxViewState`（支援 `PresentationTime` 只讀凍結與 `ViewBookmark` 書籤棧）與異步 QUIC 雙工橋 `DebugSessionBridge`（內置 `500 ms` 自動心跳續租）；
-   - **第二期 3D 表現視口（`viewport/`）**：**C++20 + `Cesium Native` (`3D Tiles 1.1`) + `Google Filament`（原生 Metal / Vulkan）+ `Dear ImGui`**；嚴格只讀消費 `ObservedEntity`、`StateFrame`、`TacticalGraphic` 與 `FactEvent`，本地執行 `Floating Origin ENU` 減算、`A0–A5` 資源佔位調度、組合式軍標繪製與外置攝像頭渲染；
+   - **第二期 3D 表現視口（`viewport/`）**：**C++20 + `Cesium Native v0.67.0` (`3D Tiles 1.1`) + `Google Filament v1.81.1`（原生 Metal / Vulkan）+ `RmlUi 6.2`（`FreeType`）**；嚴格只讀消費 `ObservedEntity`、`StateFrame`、`TacticalGraphic` 與 `FactEvent`，透過符號隔離共享庫 `our_cesium_tiles` 異步流送行星地形，本地執行雙精度質心重定基與 `f64` 相機相對矩陣減算、`A0–A5` 資源佔位調度與單一聲明式 UI 渲染；
    - **跨語言共享語言包（`locales/*.toml`）**：雙端共讀 `zh-TW.toml` 與 `en-US.toml`，啟動時強制執行鍵集合與 `{placeholder}` 100% 對等校驗；
    - **零侵入產品化想定（`scenarios/*.toml` -> `CompiledScenario`）**：在不可變 `CatalogRegistry`（`templates` + `org_nodes`）基礎上正交聲明 `[initial_camera]` 與 `[[initial_entities]]` 開局經緯高部署，由 `our-schema-check` 統一校驗並由 `our-server` 於 `tick = 0` 原生實例化，**嚴禁在任何產品源碼中硬編碼測試座標或裝備 ID**。

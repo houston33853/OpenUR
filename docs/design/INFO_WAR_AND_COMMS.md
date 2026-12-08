@@ -72,10 +72,30 @@ CommsNode (掛載於 EntityInstance)
 ├── emcon_level: EmconLevel                     // Alpha | Bravo | Charlie | Delta
 ├── is_relay_capable: bool
 ├── active_relay_hops: u8
+├── rtt_ms / downlink_one_way_ms: u32           // 含光速/水聲傳播、Burst 幀化與干擾 ARQ 重傳膨脹
+├── downlink_rx_available: bool                 // 單向廣播下行可達標誌（支撐 Bravo 靜默接聽與 Alpha 守聽喚醒）
 ├── gnss_locked: bool
 ├── gnss_drift_offset_ecef: [f64; 3]            // 本機自知座標與真實座標的累積偏移
 └── link_state: Connected | Degraded | Lost
 ```
+
+### 3.1 C2 命令下行與態勢反饋上行的物理延遲及中斷規則（`1.4a.0b`）
+
+嚴禁讓遠程無線載具（掛載 `CommsNode` 且 `is_c2_anchor == false`）在斷鏈或高延遲介質下享有「瞬時穿牆指令」或「友軍上帝視角」：
+
+1. **三類下行指令 × 四級 `EMCON` 接收矩陣**：
+   - **雙向交互控制（`AcquireControlLease`、`ControlSlotInput`、`LeaseHeartbeat`、`DesignateTarget`）**：要求雙向鏈路在網（`link_state != Lost`，即 `Charlie | Delta`），斷鏈或靜默即駁回 `CommsLinkLost`；
+   - **單向戰術指令廣播（`MissionTask`、`SetPosture`、`TriggerEffector`、`SetVisualMatching`、`SetTdlMemberships`、`SetLocalControlMode`、`EmbarkControl`）**：要求 `downlink_rx_available == true` 且 `emcon_level != Alpha`（允許 `Bravo` 單向靜默接聽改航，但 `Alpha` 全靜默隔離戰術數據機；注：內核端側無槽位直驅原語 `SetMotionIntent` 從不暴露於遠程網路協議，遠程席位搖桿輸入一律走 `ControlSlotInput` 雙向交互控制）；
+   - **守聽信道喚醒（`SetEmconLevel`）**：要求物理波束可達（`downlink_rx_available == true`），若受地形遮擋、超距、強干擾（`>= 0.95`）或 `COMMS/POWER` 損毀阻斷，同樣無法喚醒並駁回 `CommsLinkLost`；
+   - **有線回傳錨點（`is_c2_anchor == true`）或無無線組件固定設施**：只要供能完好（`overall_ratio > 0` 且無 `POWER` 損毀），與後方席位維持 `0 ms` 有線直連。
+2. **在途飛行佇列與中途斷鏈丟包（`InFlightC2Command`）**：
+   - 單程離散延遲拍數按物理傳播與干擾 ARQ 重傳耗時計算：
+     $$\Delta \text{ticks} = \left\lfloor \frac{\text{one\_way\_ms} + \Delta t_{\text{fixed}} / 2}{\Delta t_{\text{fixed}}} \right\rfloor$$
+   - 近距視距無線電（`one_way_ms ~ 1 ms < 25 ms`）當拍生效（$\Delta \text{ticks} = 0$）；GEO 衛通（`125 ms` $\rightarrow 3$ 拍）、多跳干擾重傳鏈路與水下聲學鏈路（`1,500 m/s`，數公里即數十至上百拍）進入 `in_flight_c2_commands` 佇列並發出 `command_dispatched`；
+   - 當抵達 `arrival_tick` 時再次校驗目標下行可達性：若信號飛行途中遭遇強電磁壓制或地形遮蔽斷鏈，指令投遞失敗並向指揮席發出 `command_delivery_failed`（全部在途狀態納入 `state_hash` 與 `WorldSnapshot`）。
+3. **友軍上行遙測延遲與失聯凍結（`FriendlyTelemetryReport`）**：
+   - 前線無線單位僅在雙向上行開通（`link_state != Lost`）時按單程延遲向後方 C2 上報自身狀態（`last_c2_reports` + `in_flight_uplink_reports`）；
+   - 一旦失聯或進入 `Alpha / Bravo` 禁發態，後方非白方席位：① 停止接收該單位的高頻 `StateFrame` 運動報文、本機產生的戰損/狀態 `FactEvent`（如 `entity_damaged`）及實時感測覆蓋圈；② 態勢圖上該友軍轉為虛線 `Estimated` / `Historical` 框，位置與血量嚴格凍結在斷鏈前最後一次成功回傳值（`observed_tick = reported_tick`），並隨失聯時長擴大慣導外推誤差圓（`ImpactZone`），直至恢復通聯重新回傳。
 
 ---
 

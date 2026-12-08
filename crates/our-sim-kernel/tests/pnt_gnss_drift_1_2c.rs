@@ -163,6 +163,7 @@ fn gnss_denial_zone_diverges_true_course_accumulates_ins_error_and_relock_conver
             command: KernelCommand::SetGnssDenialZone {
                 zone_id: 42,
                 area: denial_sphere,
+                reason: "test_denial_42".to_owned(),
             },
         })
         .unwrap();
@@ -255,7 +256,10 @@ fn gnss_denial_zone_diverges_true_course_accumulates_ins_error_and_relock_conver
             target_tick: 201,
             client_seq: 51,
             source_entity_id: 1,
-            command: KernelCommand::ClearGnssDenialZone { zone_id: 999 },
+            command: KernelCommand::ClearGnssDenialZone {
+                zone_id: 999,
+                reason: "test_clear_999".to_owned(),
+            },
         })
         .unwrap();
     let r201 = world.step_one_tick().unwrap();
@@ -282,7 +286,10 @@ fn gnss_denial_zone_diverges_true_course_accumulates_ins_error_and_relock_conver
             target_tick: 202,
             client_seq: 60,
             source_entity_id: 1,
-            command: KernelCommand::ClearGnssDenialZone { zone_id: 42 },
+            command: KernelCommand::ClearGnssDenialZone {
+                zone_id: 42,
+                reason: "test_clear_42".to_owned(),
+            },
         })
         .unwrap();
     let r202 = world.step_one_tick().unwrap();
@@ -352,6 +359,7 @@ fn visual_terrain_matching_arrests_and_trims_drift_inside_denial_zone_with_snaps
             command: KernelCommand::SetGnssDenialZone {
                 zone_id: 7,
                 area: BoundingSphereEcef::try_new(SpaceZoneId::GLOBAL, center, 50_000.0).unwrap(),
+                reason: "test_denial_7".to_owned(),
             },
         })
         .unwrap();
