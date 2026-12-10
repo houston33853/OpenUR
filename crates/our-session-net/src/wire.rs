@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use glam::Quat;
 
 use our_schema::{
-    Affiliation, BattleDimension, EchelonLevel, EmconLevel, Identifier, OrgId, PostureState,
-    ProvenanceKind, RoEPolicy,
+    Affiliation, BattleDimension, CatalogRegistry, EchelonLevel, EmconLevel, EntityTemplate,
+    Identifier, OrgId, PostureState, ProvenanceKind, RoEPolicy,
 };
 use our_sim_kernel::{
     ActiveControlMode, EffectAimTarget, EventSourceKind, FactEvent, ImpactZone, InfoKind,
@@ -15,7 +15,7 @@ use our_sim_kernel::{
 };
 use our_spatial::{
     canonicalize_f32, canonicalize_f64, canonicalize_unit_quat, BoundingSphereEcef, EcefPos,
-    MotionIntent, SpaceZoneId, TransformEcef,
+    LlaCoord, MotionIntent, SpaceZoneId, TransformEcef,
 };
 
 use crate::SessionError;
@@ -128,6 +128,77 @@ impl PermissionMask {
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
+}
+
+#[inline]
+pub fn vec3_f32_to_pb(v: [f32; 3]) -> pb::Vec3F32 {
+    pb::Vec3F32 {
+        x: canonicalize_f32(v[0]),
+        y: canonicalize_f32(v[1]),
+        z: canonicalize_f32(v[2]),
+    }
+}
+
+pub fn initial_camera_to_pb(lla: LlaCoord, half_extent_m: f64) -> pb::InitialCameraHint {
+    pb::InitialCameraHint {
+        lat_deg: canonicalize_f64(lla.lat_deg()),
+        lon_deg: canonicalize_f64(lla.lon_deg()),
+        alt_m: canonicalize_f64(lla.alt_m()),
+        half_extent_m: canonicalize_f64(half_extent_m),
+    }
+}
+
+/// Project an immutable `EntityTemplate`'s decorative `PresentationSpec` into wire metadata
+/// (`ServerWelcome.template_catalog`, zero simulation truth authority).
+pub fn template_presentation_to_pb(tpl: &EntityTemplate) -> pb::TemplatePresentationMeta {
+    let pres = tpl.presentation_spec();
+    let sym = pres.symbol();
+    let camera_mounts = pres
+        .camera_mounts()
+        .iter()
+        .map(|m| {
+            let [yaw, pitch] = m.default_yaw_pitch_rad();
+            pb::CameraMountMeta {
+                mount_id: m.mount_id().as_str().to_owned(),
+                offset_body_flu_m: Some(vec3_f32_to_pb(m.offset_body_flu_m())),
+                default_yaw_rad: canonicalize_f32(yaw),
+                default_pitch_rad: canonicalize_f32(pitch),
+                fov_vertical_rad: canonicalize_f32(m.fov_vertical_rad()),
+            }
+        })
+        .collect();
+
+    pb::TemplatePresentationMeta {
+        template_hash: tpl.template_hash().as_bytes().to_vec(),
+        logical_id: tpl.logical_id().as_str().to_owned(),
+        version: tpl.version(),
+        provenance: provenance_to_pb(tpl.provenance().kind()) as i32,
+        symbol: Some(pb::SymbolTemplateMeta {
+            pack_id: sym.pack_id.as_str().to_owned(),
+            domain: battle_dimension_to_pb(sym.domain) as i32,
+            default_echelon: echelon_to_pb(sym.default_echelon) as i32,
+            function_code: sym.function_code.as_str().to_owned(),
+        }),
+        proxy_box_half_extents_m: Some(vec3_f32_to_pb(pres.proxy_box_half_extents_m())),
+        glb_asset_hash: pres
+            .glb_asset_hash()
+            .map(|h| h.as_bytes().to_vec())
+            .unwrap_or_default(),
+        camera_mounts,
+        audio_profile_id: pres
+            .audio_profile_id()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_default(),
+    }
+}
+
+/// Deterministically export all template presentation entries in `CatalogRegistry` (already sorted
+/// by `ContentHash` in `CatalogRegistry::templates()`).
+pub fn catalog_presentations_to_pb(registry: &CatalogRegistry) -> Vec<pb::TemplatePresentationMeta> {
+    registry
+        .templates()
+        .map(template_presentation_to_pb)
+        .collect()
 }
 
 #[inline]

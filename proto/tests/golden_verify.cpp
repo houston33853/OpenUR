@@ -227,6 +227,19 @@ int main(int argc, char** argv) {
         require(se.welcome().permission_mask() == 0xFFu, "permission_mask mismatch");
         require(se.welcome().scenario_hash().size() == 32, "scenario_hash must be 32 bytes");
         require(se.welcome().fixed_dt_ms() == 50ULL, "fixed_dt_ms mismatch");
+        require(se.welcome().has_initial_camera(), "welcome must carry initial_camera");
+        require(std::abs(se.welcome().initial_camera().lat_deg() - 24.02) < 1e-12, "initial_camera.lat_deg mismatch");
+        require(std::abs(se.welcome().initial_camera().lon_deg() - 121.02) < 1e-12, "initial_camera.lon_deg mismatch");
+        require(std::abs(se.welcome().initial_camera().half_extent_m() - 45000.0) < 1e-9, "initial_camera.half_extent_m mismatch");
+        require(se.welcome().template_catalog_size() == 1, "template_catalog_size must be 1");
+        const auto& tm = se.welcome().template_catalog(0);
+        require(tm.template_hash().size() == 32, "template_hash must be 32 bytes");
+        require(tm.logical_id() == "our:air/recon_uav", "logical_id mismatch");
+        require(tm.version() == 1u, "version mismatch");
+        require(tm.symbol().function_code() == "uav_recon", "function_code mismatch");
+        require(std::abs(tm.proxy_box_half_extents_m().x() - 2.4f) < 1e-6f, "proxy_box x mismatch");
+        require(tm.glb_asset_hash().size() == 32, "glb_asset_hash must be 32 bytes");
+        require(tm.camera_mounts_size() == 1 && tm.camera_mounts(0).mount_id() == "eo_nose", "camera_mounts mismatch");
 
         std::string s_rt;
         require(se.SerializeToString(&s_rt), "failed to serialize ServerEnvelope");

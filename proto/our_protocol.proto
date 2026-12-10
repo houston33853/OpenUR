@@ -125,6 +125,12 @@ message Vec3F64 {
   double z = 3;
 }
 
+message Vec3F32 {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+}
+
 message QuatF32 {
   float x = 1;
   float y = 2;
@@ -151,7 +157,41 @@ message ImpactZone {
   float orientation_rad = 4;
 }
 
-// --- 會話握手、權限與訂閱視圖 ---
+// --- 會話握手、權限、開放目錄表現元數據與訂閱視圖 ---
+
+message CameraMountMeta {
+  string mount_id = 1;
+  Vec3F32 offset_body_flu_m = 2; // 機體局部 FLU (+X 前, +Y 左, +Z 上) 偏移（米）
+  float default_yaw_rad = 3;
+  float default_pitch_rad = 4;
+  float fov_vertical_rad = 5;
+}
+
+message SymbolTemplateMeta {
+  string pack_id = 1;
+  BattleDimension domain = 2;
+  EchelonLevel default_echelon = 3;
+  string function_code = 4;
+}
+
+message TemplatePresentationMeta {
+  bytes template_hash = 1;              // SHA-256 (32 bytes)，與 ObservedEntity.asset_template_hash 唯一對應
+  string logical_id = 2;                // 例如 "our:air/recon_uav"
+  uint32 version = 3;
+  ProvenanceKind provenance = 4;
+  SymbolTemplateMeta symbol = 5;
+  Vec3F32 proxy_box_half_extents_m = 6; // A1 幾何代理盒 FLU 半尺寸（米）
+  bytes glb_asset_hash = 7;             // 可選 32-byte SHA-256（空表示無 M5 外部 .glb，直接使用 A0/A1）
+  repeated CameraMountMeta camera_mounts = 8;
+  string audio_profile_id = 9;
+}
+
+message InitialCameraHint {
+  double lat_deg = 1;
+  double lon_deg = 2;
+  double alt_m = 3;
+  double half_extent_m = 4;
+}
 
 message ClientHello {
   uint32 protocol_version = 1;
@@ -172,6 +212,8 @@ message ServerWelcome {
   uint64 current_tick = 8;
   float actual_speed = 9;
   bool is_paused = 10;
+  InitialCameraHint initial_camera = 11;                   // 房間想定初始鏡頭錨點提示（可選）
+  repeated TemplatePresentationMeta template_catalog = 12; // 房間開放目錄表現元數據（供單機/遠端視口統一使用）
 }
 
 message SubscriptionUpdate {

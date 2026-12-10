@@ -27,7 +27,7 @@ use our_sim_kernel::{
     KernelInputEnvelope, SessionClock, SimWorld, SpawnParams, SyncTier,
 };
 use our_spatial::{
-    BoundingSphereEcef, EcefPos, EntityId, EnvProvider, SpaceZoneId, TransformEcef,
+    BoundingSphereEcef, EcefPos, EntityId, EnvProvider, LlaCoord, SpaceZoneId, TransformEcef,
     Wgs84FallbackEnv,
 };
 
@@ -44,8 +44,9 @@ use crate::telemetry::{spawn_metrics_server, ServerTelemetry};
 use crate::tls::{build_ephemeral_server_config, build_pem_server_config};
 use crate::transport::{send_state_frame_datagram, write_proto_frame, ProtoFrameReader};
 use crate::wire::{
-    bounding_sphere_from_pb, control_mode_to_pb, decode_command_envelope, fact_event_to_pb, pb,
-    sync_tier_from_i32, ClientSessionRole, DecodedWireCommand, PermissionMask, PROTOCOL_VERSION,
+    bounding_sphere_from_pb, catalog_presentations_to_pb, control_mode_to_pb,
+    decode_command_envelope, fact_event_to_pb, initial_camera_to_pb, pb, sync_tier_from_i32,
+    ClientSessionRole, DecodedWireCommand, PermissionMask, PROTOCOL_VERSION,
 };
 use crate::SessionError;
 
@@ -385,7 +386,7 @@ impl OurServer {
             })?;
         }
 
-        Self::start_from_world(config, world).await
+        Self::start_from_world_with_camera(config, world, scenario.initial_camera).await
     }
 
     /// Single canonical room server launcher hosting an already-constructed `SimWorld`
@@ -394,9 +395,22 @@ impl OurServer {
         config: ServerConfig,
         world: SimWorld,
     ) -> Result<Self, SessionError> {
+        Self::start_from_world_with_camera(config, world, None).await
+    }
+
+    /// Canonical room server launcher carrying optional scenario `[initial_camera]` metadata so both
+    /// `--local-mode` and remote `--connect` viewport clients receive unified room presentation metadata.
+    pub async fn start_from_world_with_camera(
+        config: ServerConfig,
+        world: SimWorld,
+        initial_camera: Option<(LlaCoord, f64)>,
+    ) -> Result<Self, SessionError> {
         config.validate()?;
 
         let scenario_hash = world.catalog().catalog_hash()?;
+        let initial_camera_pb =
+            initial_camera.map(|(lla, half_ext)| initial_camera_to_pb(lla, half_ext));
+        let template_catalog_pb = Arc::new(catalog_presentations_to_pb(world.catalog()));
         let catalog_for_replay = world.catalog().clone();
         let env_for_replay = Arc::clone(world.env_arc());
 
@@ -494,6 +508,7 @@ impl OurServer {
                     sim_tx,
                     telemetry,
                     forked_children,
+                    initial_camera,
                 )
                 .await;
             })
@@ -547,6 +562,7 @@ impl OurServer {
             let max_clients = config.network.max_clients as usize;
             let stream_outbox_capacity = config.network.stream_outbox_capacity;
             let auth_cfg = Arc::clone(&auth_cfg);
+            let template_catalog_pb = Arc::clone(&template_catalog_pb);
             tokio::spawn(async move {
                 while !shutdown_flag.load(Ordering::Relaxed) {
                     let Some(incoming) = endpoint.accept().await else {
@@ -558,6 +574,8 @@ impl OurServer {
                     let replay_tx = replay_tx.clone();
                     let next_session_id = Arc::clone(&next_session_id);
                     let auth_cfg = Arc::clone(&auth_cfg);
+                    let template_catalog_pb = Arc::clone(&template_catalog_pb);
+                    let initial_camera_pb = initial_camera_pb;
                     tokio::spawn(async move {
                         if let Err(err) = handle_connection(
                             incoming,
@@ -569,6 +587,8 @@ impl OurServer {
                             telemetry,
                             sim_tx,
                             replay_tx,
+                            initial_camera_pb,
+                            template_catalog_pb,
                         )
                         .await
                         {
@@ -683,6 +703,8 @@ async fn handle_connection(
     telemetry: Arc<ServerTelemetry>,
     sim_tx: mpsc::Sender<SimMessage>,
     replay_tx: mpsc::Sender<ReplayWorkerMsg>,
+    initial_camera_pb: Option<pb::InitialCameraHint>,
+    template_catalog_pb: Arc<Vec<pb::TemplatePresentationMeta>>,
 ) -> Result<(), SessionError> {
     let conn = incoming.await.map_err(|e| SessionError::Transport {
         reason: format!("QUIC incoming handshake failed: {e}"),
@@ -805,6 +827,8 @@ async fn handle_connection(
     })?;
 
     let session_id = next_session_id.fetch_add(1, Ordering::Relaxed);
+    let include_presentation_meta =
+        permissions.contains(PermissionMask::OBSERVATION) && !hello.is_agent_client;
     let welcome = pb::ServerEnvelope {
         payload: Some(pb::server_envelope::Payload::Welcome(pb::ServerWelcome {
             accepted: true,
@@ -817,6 +841,16 @@ async fn handle_connection(
             current_tick: meta.current_tick,
             actual_speed: meta.actual_speed,
             is_paused: meta.is_paused,
+            initial_camera: if include_presentation_meta {
+                initial_camera_pb
+            } else {
+                None
+            },
+            template_catalog: if include_presentation_meta {
+                (*template_catalog_pb).clone()
+            } else {
+                Vec::new()
+            },
         })),
     };
     write_proto_frame(&mut send, &welcome).await?;
@@ -943,6 +977,8 @@ fn make_reject_welcome(reason: &str) -> pb::ServerEnvelope {
             current_tick: 0,
             actual_speed: 0.0,
             is_paused: false,
+            initial_camera: None,
+            template_catalog: Vec::new(),
         })),
     }
 }
@@ -2074,6 +2110,7 @@ async fn run_replay_worker(
     sim_tx: mpsc::Sender<SimMessage>,
     telemetry: Arc<ServerTelemetry>,
     forked_children: Arc<Mutex<Vec<OurServer>>>,
+    initial_camera: Option<(LlaCoord, f64)>,
 ) {
     let mut cursors: HashMap<u64, (ReplayCursor, u32)> = HashMap::new();
     let mut step_interval = tokio::time::interval(REPLAY_STEP_POLL_INTERVAL);
@@ -2362,7 +2399,9 @@ async fn run_replay_worker(
                             SocketAddr::new(base_config.observability.metrics_listen_addr.ip(), 0);
                         child_cfg.simulation.default_pause_on_start = true;
 
-                        match spawn_forked_server_boxed(child_cfg, forked_world).await {
+                        match spawn_forked_server_boxed(child_cfg, forked_world, initial_camera)
+                            .await
+                        {
                             Ok(child_server) => {
                                 let ready = child_server.ready_info().clone();
                                 forked_children.lock().await.push(child_server);
@@ -2453,6 +2492,11 @@ async fn run_replay_worker(
 fn spawn_forked_server_boxed(
     config: ServerConfig,
     world: SimWorld,
+    initial_camera: Option<(LlaCoord, f64)>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OurServer, SessionError>> + Send>> {
-    Box::pin(OurServer::start_from_world(config, world))
+    Box::pin(OurServer::start_from_world_with_camera(
+        config,
+        world,
+        initial_camera,
+    ))
 }

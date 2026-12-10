@@ -126,6 +126,42 @@ fn rust_cpp20_python_golden_bytes_zero_divergence() {
             current_tick: 4200,
             actual_speed: 1.0,
             is_paused: false,
+            initial_camera: Some(pb::InitialCameraHint {
+                lat_deg: 24.02,
+                lon_deg: 121.02,
+                alt_m: 0.0,
+                half_extent_m: 45_000.0,
+            }),
+            template_catalog: vec![pb::TemplatePresentationMeta {
+                template_hash: vec![0xCD; 32],
+                logical_id: "our:air/recon_uav".to_owned(),
+                version: 1,
+                provenance: pb::ProvenanceKind::ProvenanceFictionalParam as i32,
+                symbol: Some(pb::SymbolTemplateMeta {
+                    pack_id: "app6_std".to_owned(),
+                    domain: pb::BattleDimension::DomainAir as i32,
+                    default_echelon: pb::EchelonLevel::EchelonIndividual as i32,
+                    function_code: "uav_recon".to_owned(),
+                }),
+                proxy_box_half_extents_m: Some(pb::Vec3F32 {
+                    x: 2.4,
+                    y: 3.8,
+                    z: 0.6,
+                }),
+                glb_asset_hash: vec![0xEE; 32],
+                camera_mounts: vec![pb::CameraMountMeta {
+                    mount_id: "eo_nose".to_owned(),
+                    offset_body_flu_m: Some(pb::Vec3F32 {
+                        x: 1.5,
+                        y: 0.0,
+                        z: -0.25,
+                    }),
+                    default_yaw_rad: 0.0,
+                    default_pitch_rad: -0.2,
+                    fov_vertical_rad: 0.8,
+                }],
+                audio_profile_id: "audio_light_prop_uav".to_owned(),
+            }],
         })),
     };
     let server_pb = server_env.encode_to_vec();

@@ -551,9 +551,27 @@ classDiagram
 
     class CesiumTilesetBridge {
         <<our_cesium_tiles SHARED Allowlist>>
-        +wgs84_geodetic_to_ecef(geodetic) EcefVec3
-        +wgs84_ecef_to_geodetic(ecef) Wgs84Geodetic
-        +update(frustum, callbacks) TilesetFrameStats
+        +create(config, callbacks) CesiumTilesetBridge$
+        +wgs84_geodetic_to_ecef(geodetic) EcefVec3$
+        +wgs84_ecef_to_geodetic(ecef) Wgs84Geodetic$
+        +update_view_and_load(view, dt, out) TilesetFrameStats
+    }
+
+    class QuicSessionBridge {
+        <<our_quic_net SHARED Allowlist>>
+        +connect(options) QuicSessionBridge$
+        +connect_local_autolaunch(server_bin, scenario) QuicSessionBridge$
+        +welcome() WireServerWelcome
+        +drain_inbound(out_msgs, out_frames)
+        +send_subscription(sub)
+        +send_set_time_scale(pause, speed) u64
+    }
+
+    class EmbeddedServerProcess {
+        <<our_quic_net SHARED Allowlist>>
+        +spawn_local(server_bin, scenario) EmbeddedServerProcess$
+        +ready_banner() ServerReadyBanner
+        +shutdown()
     }
 
     class RmlUiFilamentBridge {
@@ -579,6 +597,7 @@ classDiagram
     PlanetaryGlobeScene *-- CesiumTilesetBridge : isolated_tileset_stream
     PlanetaryGlobeScene ..> QualityPresetSpec : applies_CSM_and_AA
     RmlUiFilamentBridge ..> DiagnosticsModelController : binds_DataModelHandle
+    QuicSessionBridge *-- EmbeddedServerProcess : optional_local_mode_owner
 ```
 
 ---
@@ -591,6 +610,6 @@ classDiagram
    - 高頻批量運動狀態（`StateFrame`）：固定頭部 + 小端緊湊定長實體/聚合簇記錄數組（CI 三語言黃金字節對拍）。
 3. **跨平台表現與本地化層（`crates/our-debug-2d/`、`viewport/`、`locales/`、`scenarios/`）**：
    - **第一期 2D 態勢沙盤（`crates/our-debug-2d/`）**：純 Rust `egui` 客戶端，分離無權威表現快照 `SandboxViewState`（支援 `PresentationTime` 只讀凍結與 `ViewBookmark` 書籤棧）與異步 QUIC 雙工橋 `DebugSessionBridge`（內置 `500 ms` 自動心跳續租）；
-   - **第二期 3D 表現視口（`viewport/`）**：**C++20 + `Cesium Native v0.67.0` (`3D Tiles 1.1`) + `Google Filament v1.81.1`（原生 Metal / Vulkan）+ `RmlUi 6.2`（`FreeType`）**；嚴格只讀消費 `ObservedEntity`、`StateFrame`、`TacticalGraphic` 與 `FactEvent`，透過符號隔離共享庫 `our_cesium_tiles` 異步流送行星地形，本地執行雙精度質心重定基與 `f64` 相機相對矩陣減算、`A0–A5` 資源佔位調度與單一聲明式 UI 渲染；
+   - **第二期 3D 表現視口（`viewport/`）**：**C++20 + `Cesium Native v0.67.0` (`3D Tiles 1.1`) + `Google Filament v1.81.1`（原生 Metal / Vulkan）+ `RmlUi 6.2`（`FreeType`）+ `our_quic_net`（`ngtcp2` + `OpenSSL 3` + `Protobuf`）**；嚴格只讀消費 `ServerWelcome.template_catalog`、`ObservedEntity`、`StateFrame`、`TacticalGraphic` 與 `FactEvent`，透過符號隔離共享庫 `our_cesium_tiles` 異步流送行星地形與 `our_quic_net` 雙通道收發（兩者跨 `.dylib` 邊界均禁止拋出異常，統一走 `AbiStatus`），本地執行雙精度質心重定基與 `f64` 相機相對矩陣減算、`A0–A5` 資源佔位調度與單一聲明式 UI 渲染；
    - **跨語言共享語言包（`locales/*.toml`）**：雙端共讀 `zh-TW.toml` 與 `en-US.toml`，啟動時強制執行鍵集合與 `{placeholder}` 100% 對等校驗；
    - **零侵入產品化想定（`scenarios/*.toml` -> `CompiledScenario`）**：在不可變 `CatalogRegistry`（`templates` + `org_nodes`）基礎上正交聲明 `[initial_camera]` 與 `[[initial_entities]]` 開局經緯高部署，由 `our-schema-check` 統一校驗並由 `our-server` 於 `tick = 0` 原生實例化，**嚴禁在任何產品源碼中硬編碼測試座標或裝備 ID**。

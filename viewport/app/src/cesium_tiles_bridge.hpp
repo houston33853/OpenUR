@@ -8,6 +8,10 @@
 // - Compiled into `our_cesium_tiles` (`SHARED`, `-fvisibility=hidden`) so Cesium Native's static
 //   vcpkg dependencies (`abseil`, `zstd`, `draco`, `ktx`, `s2geometry`, `openssl`, `curl`) have
 //   zero ODR or duplicate-symbol collisions with Google Filament's static libraries.
+// - Zero C++ exceptions cross this boundary (`FIL-03`): construction goes through the `noexcept`
+//   `create_abi` factory and is re-thrown by the inline `create` wrapper in the caller's TU.
+
+#include "abi_status.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -162,7 +166,22 @@ struct TilesetFrameStats {
 /// RAII PIMPL facade over `Cesium3DTilesSelection::Tileset`, `CesiumAsync::AsyncSystem`, and `CesiumCurl::CurlAssetAccessor`.
 class OUR_CESIUM_BRIDGE_API CesiumTilesetBridge {
 public:
-    CesiumTilesetBridge(const TilesetSourceConfig& config, TileRendererCallbacks callbacks);
+    /// Construct a tileset bridge; throws `std::invalid_argument` / `std::runtime_error` in the caller's TU.
+    static std::unique_ptr<CesiumTilesetBridge> create(
+        const TilesetSourceConfig& config,
+        TileRendererCallbacks callbacks) {
+        std::unique_ptr<CesiumTilesetBridge> out;
+        std::string err;
+        throw_if_abi_error(create_abi(config, std::move(callbacks), out, err), err);
+        return out;
+    }
+
+    static AbiStatus create_abi(
+        const TilesetSourceConfig& config,
+        TileRendererCallbacks callbacks,
+        std::unique_ptr<CesiumTilesetBridge>& out_bridge,
+        std::string& out_error) noexcept;
+
     ~CesiumTilesetBridge();
 
     CesiumTilesetBridge(const CesiumTilesetBridge&) = delete;
@@ -180,6 +199,8 @@ public:
 
 private:
     struct Impl;
+    explicit CesiumTilesetBridge(std::unique_ptr<Impl> impl) noexcept;
+
     std::unique_ptr<Impl> impl_;
 };
 

@@ -119,6 +119,19 @@ def main() -> int:
     assert se.welcome.permission_mask == 0xFF
     assert len(se.welcome.scenario_hash) == 32
     assert se.welcome.fixed_dt_ms == 50
+    assert se.welcome.HasField("initial_camera")
+    assert abs(se.welcome.initial_camera.lat_deg - 24.02) < 1e-12
+    assert abs(se.welcome.initial_camera.lon_deg - 121.02) < 1e-12
+    assert abs(se.welcome.initial_camera.half_extent_m - 45000.0) < 1e-9
+    assert len(se.welcome.template_catalog) == 1
+    tm = se.welcome.template_catalog[0]
+    assert len(tm.template_hash) == 32
+    assert tm.logical_id == "our:air/recon_uav"
+    assert tm.version == 1
+    assert tm.symbol.function_code == "uav_recon"
+    assert abs(tm.proxy_box_half_extents_m.x - 2.4) < 1e-6
+    assert len(tm.glb_asset_hash) == 32
+    assert len(tm.camera_mounts) == 1 and tm.camera_mounts[0].mount_id == "eo_nose"
     (golden_dir / "server_envelope_py_roundtrip.pb").write_bytes(se.SerializeToString())
 
     print("PYTHON_GOLDEN_OK")

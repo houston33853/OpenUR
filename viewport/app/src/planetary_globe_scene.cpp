@@ -263,7 +263,7 @@ PlanetaryGlobeScene::PlanetaryGlobeScene(
             this->free_tile_resources(worker_payload, main_render_handle);
         },
     };
-    tileset_bridge_ = std::make_unique<CesiumTilesetBridge>(tileset_config, std::move(callbacks));
+    tileset_bridge_ = CesiumTilesetBridge::create(tileset_config, std::move(callbacks));
 }
 
 PlanetaryGlobeScene::~PlanetaryGlobeScene() {

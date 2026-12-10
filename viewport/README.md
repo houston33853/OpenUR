@@ -12,6 +12,10 @@
   - CPU `f64` 相機相對矩陣減算（`world_ecef - eye_ecef`）與動態海拔近遠裁面，支援從 `28,000 km` 全球軌道平滑下鑽至近地視角；
   - 獨立離線資產生成工具 `our-gen-wgs84-tileset` 於構建期產出外部多級 `OGC 3D Tiles 1.1` 地球數據集（零測試數據寫入產品運行時），同時原生支援 `--tileset-url <https://...|file://...>` 與 `--ion-asset <id> --ion-token <token>` 流送任意真實全球 `3D Tiles 1.1` 服務。
 - **萬級硬體實例化與 CSM 級聯陰影（`2.1a.1`）**：按 `Engine::getMaxAutomaticInstances()` 組織空間分塊 `InstanceBuffer` 與 Zhang 實用分割 `1–4` 級聯陰影，支援 `Low / Medium / High / Ultra` 四檔畫質運行期熱切換。
+- **雙通道 QUIC 客戶端與單機自動拉起（`2.1b.0` `our_quic_net`）**：
+  - 原生 `libngtcp2 + ngtcp2_crypto_ossl + OpenSSL 3 + Protobuf` 封裝於符號隔離共享庫 `our_quic_net`（`SHARED`，`-fvisibility=hidden` + 導出符號白名單，跨 `.dylib` 邊界統一 `noexcept` + [`AbiStatus`](./app/src/abi_status.hpp)）；
+  - 可靠雙向 `Stream`（`u32 LE` + `our_protocol.proto`，含 `ServerWelcome.template_catalog` 與 `initial_camera` 表現元數據下發）與不可靠 `Datagram`（`24B Header + N×56B StateFrame`，編譯期 `static_assert` 鎖定字節佈局與亂序去重）；
+  - 強制 TLS 1.3 DER SHA-256 指紋釘扎或 CA PEM 驗簽，並內建 `EmbeddedServerProcess` 自動拉起 `our-server --local-mode` 子進程。
 - **單一 `RmlUi`（`6.2` + FreeType）聲明式介面體系（`2.1a.3`）**：徹底移除 `Dear ImGui`，全體 UI 統一採用 `.rml` + `.rcss` + C++20 `Rml::DataModelHandle` 雙向響應綁定與 [`RmlUiFilamentBridge`](./app/src/rmlui_filament_bridge.hpp)（含系統漢字/ASCII 自動字型載入、Retina HiDPI 座標對齊、3 幀延遲 GPU 緩衝銷毀與 GPU `clipRect` 裁剪；詳見 [`DESIGN_RATIONALE_AND_VERIFICATION.md §2.4–§2.5`](../docs/architecture/DESIGN_RATIONALE_AND_VERIFICATION.md)）。
 - **第三方依賴治理與上游 PR 追蹤**：嚴格維持 100% 原生（Vanilla）零魔改，詳見 [`UPSTREAM_DEPENDENCIES.md`](../docs/UPSTREAM_DEPENDENCIES.md)（含已實證的 `RmlUi 6.2` 裁剪/HiDPI/滾輪問題清冊與上游貢獻建議）及 [`OPERATIONS_AND_CONFIG.md §2.4`](../docs/OPERATIONS_AND_CONFIG.md)。
 

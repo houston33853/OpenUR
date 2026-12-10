@@ -105,13 +105,31 @@ flowchart LR
   - **2.1a.3：單一 `RmlUi`（`.rml/.rcss` + C++20 `DataModel`）聲明式介面體系收斂與徹底移除 `Dear ImGui`** *(已完成驗收)*
     - *交付物*：CMake `FetchContent` 原廠零補丁接入 `FreeType 2.13.3` + `RmlUi 6.2`（MIT，統一複用上游 `RmlUi_Platform_SDL.cpp` 並在事件適配層補償 SDL2 Retina HiDPI 座標與 `dp` 密度比）、跨平台材質 `ui_rmlui.mat -> ui_rmlui.filamat`、`RmlUiFilamentBridge`（預乘 RGBA8 字型/紋理上傳、3 幀延遲 GPU 緩衝銷毀防競爭、GPU `clipRect` 裁剪、系統漢字/ASCII 自動字型探測、`.tga` 解碼）、聲明式引擎診斷面板 [diagnostics.rml](../../viewport/app/ui/diagnostics.rml) / [diagnostics.rcss](../../viewport/app/ui/diagnostics.rcss) + C++ `DiagnosticsModelController` 雙向響應綁定，以及從 `viewport/` **100% 徹底刪除 `Dear ImGui`**（零源碼與零依賴殘留）。
     - *驗收標準（Exit Criteria）*：`viewport/` 源碼與構建腳本零 `imgui` 代碼與依賴殘留；`ctest`（`headless_pbr_smoke_test`、`instanced_csm_quality_test`、`cesium_globe_tiles_test`）在 `debug` 與 `release` 雙預設 100% 通過，驗證 `.rml/.rcss` 漢字/ASCII 排版渲染、`DataModel` 響應式刷新（`2,002` 像素響應）、`overflow: hidden` 零溢流（`clipped_bleed = 0`）與非 UI 區域 3D 幀緩衝位級零污染（`untouched_3d_corner = 0`）。
-- **子階段 2.1b：雙精度 `Floating Origin ENU` 與 `M5` 單體資產惰性流送** *(當前推進步驟)*
-  - *交付物*：CPU `f64` 相機減算浮點原點管線、`M5` HTTP Range 異步拉取器、`KTX2/glTF 2.0` 工作線程解壓、固定配額磁碟 LRU 快取、`AbortToken` 取消與 `A0–A5` 狀態機。
-  - *驗收標準*：限速網路 + 隨機缺失 50% 模型跨洲高頻跳轉 30 分鐘測試中，主線程零卡頓、快取不超配額、缺失資產穩定降級 `A0/A1` 並提示（驗證 `AC-001`, `AC-002`, `AC-025`, `AC-030`）；地面 `1 m` 目標邊緣鏡頭無頂點抖動。
+- **子階段 2.1b：`our-viewport` 雙通道 QUIC 接入、`f64` Floating Origin 動態實體與 `M5` 單體資產惰性流送（分四小步穩紮穩打推進）** *(當前推進階段)*
+  - **2.1b.0：符號隔離 `our_quic_net` 雙通道客戶端、`ServerWelcome.template_catalog` 與單機自動拉起閉環** *(已完成驗收)*
+    - *交付物*：`our_quic_net`（`SHARED` 隔離 `ngtcp2 + ngtcp2_crypto_ossl + OpenSSL 3 + Protobuf`，跨 `.dylib` 邊界統一 `noexcept` + [abi_status.hpp](../../viewport/app/src/abi_status.hpp) 遵循 `FIL-03` 隔離）、`EmbeddedServerProcess` 自動拉起 `our-server --local-mode` 並強制 SHA-256 指紋釘扎（或遠端 CA PEM 驗簽）、`ServerWelcome` 統一攜帶 `initial_camera` 與 `template_catalog`（`TemplatePresentationMeta`），以及 `quic_dual_channel_bridge_test` 與三語言黃金字節測試。
+    - *驗收標準（Exit Criteria）*：`nm -gU` 驗證零第三方符號外洩；`quic_dual_channel_bridge_test` 真實拉起 `our-server` 完成 TLS 釘扎握手（篡改 1 bit 指紋 100% Fail-Fast 拒絕）、收齊可靠流 `ObservedSnapshotBatch / FactEventBatch / TacticalGraphicBatch` 與不可靠 `56B StateFrame` Datagram、雙向 `SetTimeScaleCmd / AcquireLeaseReq` 往返成功且退出零子進程殘留；`ctest` 全 4 項測試在 `debug / release` 雙預設 100% 通過。
+  - **2.1b.1：表現層四頻時鐘解耦狀態庫（`ViewportSessionState`）與 `CPU f64 Floating Origin` 動態實體渲染層**
+    - *交付物*：`ViewportSessionState`（嚴格分離 `RealTime / SimulationTime / PresentationTime / ReplayTime`、`EntityKey { is_track, id }` 防己敵 ID 碰撞、`120+ Hz` 有界航位平滑插值 + `slerp`、本地只讀凍幀而不阻斷後台 `C_NET` 收包、UI 遙測 `10–15 Hz` 節流）、`DynamicEntityLayer`（掛載至 `PlanetaryGlobeScene`，消費 `ServerWelcome.template_catalog` 實例化 `A1` 幾何代理盒與 `Affiliation` 高對比色盤、支援 `SpaceZoneId` 分區與 `f64` 相機相對矩陣減算）。
+    - *驗收標準（Exit Criteria）*：自動化 `ctest`（`floating_origin_viewport_test`）實測在地表 `|ECEF| ≈ 6,378,137 m` 處貼近 `1 m` 尺度目標邊緣 `1.5 m` 環繞旋轉時，局部相對座標誤差 `< 0.01 mm` 且離屏像素邊緣連續零頂點抖動；`120+ Hz` 插值幀間位移單調無階躍；凍幀或斷開表現端對服務端 `state_hash` 與步頻影響嚴格為 `0`。
+  - **2.1b.2：`M5` 單體資產惰性流送管線（HTTP Range + `LRU` 配額 + `AbortToken` + `A0–A5`）與離線 `.glb` 生成器**
+    - *交付物*：獨立離線資產生成工具 `our-gen-unit-assets`（零測試模型侵入產品 `src/`，依 [COMBAT_UNITS_AND_3D_ASSETS.md §4](../design/COMBAT_UNITS_AND_3D_ASSETS.md) 產出帶真實 `SHA-256` 之標準 PBR `.glb / KTX2` 包）、在隔離邊界內實現之 `HTTP Range` 異步拉取器 + 單飛去重、`AbortToken` 取消風暴防護、`DiskAssetLruCache`（物理獨立於 `.ourdem`、嚴格配額淘汰與全量 `SHA-256` Fail-Fast 校驗）、工作線程 `glTF 2.0 / KTX2` 解壓與切線預打包，以及顯式 `A0–A5`（含 `DegradedAlert`）狀態機。
+    - *驗收標準（Exit Criteria）*：自動化 `ctest`（`m5_asset_stream_lru_chaos_test`）對接測試內建限速 HTTP `Range` 伺服器（隨機注入 `50%` `404/500` 與單比特篡改）：① 高頻跨洲跳轉下離視錐請求 100% 被 `AbortToken` 中止；② 磁碟快取始終 `<= quota_bytes`；③ 缺失/損壞模型 100% 攔截並穩定降級為 `A0/A1` + 觸發 `AC-030` 告警；④ 全程主渲染執行緒無阻塞卡頓與 GPU 洩漏（驗證 `AC-001`, `AC-002`, `AC-025`, `AC-030`）。
+  - **2.1b.3：`our-viewport` 單一 `RmlUi` 聯網態勢/流送 HUD 整合、CLI 收口與端到端實機聯調終驗**
+    - *交付物*：對齊 [OPERATIONS_AND_CONFIG.md §2](../OPERATIONS_AND_CONFIG.md) 收口 `--local-mode`、`--server-bin`、`--scenario`、`--connect`、`--cert-sha256`、`--ca-pem`、`--asset-base-url`、`--asset-cache-dir`；升級 `RmlUi` 聲明式面板顯示連線健康、權威 `tick / actual_speed`、陣營實體/航跡計數、`A0–A5` 與 `M5` 快取水位、`AC-030` 缺失模型告警及一鍵暫停/倍速/表現凍幀控制。
+    - *驗收標準（Exit Criteria）*：單條命令 `our-viewport --local-mode --scenario scenarios/joint_sandbox_demo.toml` 實機跑通 3D WGS84 地球 + `our-server` 動態無人機編隊 + `M5` 模型升級 + `RmlUi` HUD 倍速/凍幀聯動；離屏 E2E `ctest` 驗證斷線告警、雙端一致與退出零子進程/GPU 洩漏。
 
-### 階段 2.2：3D 戰場表現層「表演」、組合軍標與外置攝像頭接管
-- **交付物**：五種顯示模式（`Realistic / Miniature / Symbolic / Hybrid / Abstract`）連續語義縮放、組合式 `SymbolSpec` 3D/HUD 渲染、`TacticalGraphic`（含合併火力/感知多邊形與抽象彈道/著彈區）、可配置空間圖層、機身外置多視角攝像頭切換與純表演幀間插值平滑。
-- **驗收標準**：PC 多人同房內一人於 `L_Strategic` 全局指揮組織編隊、另一人切入前線無人機 `External Camera Mount` 進行 FP/TP 高光影遙控接管並釋放交還（驗證 `AC-003`, `AC-008`, `AC-014`, `AC-016`, `AC-028`）；任意修改或斷開客戶端表現計算，服務端 `state_hash` 零變化。
+### 階段 2.2：多域戰鬥單位體系、`WRA` 條令、3D 戰場「表演」與外置攝像頭接管
+本階段依 [COMBAT_UNITS_AND_3D_ASSETS.md](../design/COMBAT_UNITS_AND_3D_ASSETS.md) 將底層 ECS 原語落實為完整可玩的多域作戰裝備體系與 3D 表現閉環：
+- **子階段 2.2a：官方多域開放裝備目錄（`catalogs/open_reference_v1/`）、`WRA` 條令與多域聯合想定**
+  - *交付物*：基於 `M2` 三層組件補全覆蓋 **空/地/海面/水下/太空/IHL 民用** 的 16+ 類參考戰鬥與保障單位模板（含無人母艦 `CarrierBay`、聲吶浮標/UUV、FPV 巡飛彈蜂群、電磁誘餌機、機動 C2 指揮站、搶修補給無人車）；在 `our-schema` 與 `our-sim-kernel` 實作 `BehaviorSpec.wra_rules`（武器釋放授權矩陣：`ROE` × 目標域 × 最低置信度 × 最大射程比例 × 齊射上限）；交付多域聯合推演想定 `scenarios/joint_multi_domain_ops.toml`。
+  - *驗收標準（Exit Criteria）*：`our-schema-check` 與 `our-sim-kernel` 測試驗證：① 廉價誘餌機無法誘發高價值防空系統越過 `WRA` 閾值浪費攔截彈；② 無人母艦可正常釋放與回收 `Air/Surface/Subsurface` 子單元；③ 全 16+ 類單位在 `WorldSnapshot` 與多域聯演下 `state_hash` 100% 確定性一致。
+- **子階段 2.2b：多域 3D `.glb / KTX2` 參考資產包、純表演活動節點與五模式語義縮放**
+  - *交付物*：擴展 `our-gen-unit-assets` 產出覆蓋 `catalogs/open_reference_v1/` 的 PBR `.glb / KTX2` 模型（嚴守 `glTF <-> FLU` 變換與 `rotor_* / turret_yaw / gun_pitch / gimbal_*` 節點規範）；在 `our-viewport` 實作五種顯示模式（`Realistic / Miniature / Symbolic / Hybrid / Abstract`）連續語義縮放、統一 `function_code`（`our_app6_v1`）組合軍標與 `TacticalGraphic`（合併火力/感知多邊形、抽象彈道與著彈區誤差橢圓）及可配置空間圖層。
+  - *驗收標準（Exit Criteria）*：自動化 `ctest` 驗證 `A1 -> A5` 模型包圍盒偏差 `<= ±10%`、純表演活動節點驅動對服務端 `state_hash` 影響為 `0`、雙端（`our-debug-2d` 與 `our-viewport`）對同一 `function_code` 渲染零歧義。
+- **子階段 2.2c：完整戰術指管上行、外置攝像頭（`CameraMount`）切換與多人異視角遙控接管終驗**
+  - *交付物*：`our_quic_net` 補齊 `MissionTaskCmd`、`DesignateTargetCmd`、`EmbarkControlCmd`、`SetEmconLevelCmd`、`SetPostureCmd`、`TriggerEffectorCmd` 完整戰術指令面；`our-viewport` 實現機身外置多視角 `CameraMount`（`offset_body_flu_m`）切換、`ControlSlot` 遙控接管/釋放交還與跨平台純表演幀間平滑。
+  - *驗收標準（Exit Criteria）*：PC 多人同房內一人於 `L_Strategic` 全局指揮組織編隊（含母艦出艙與偵打交接）、另一人切入前線無人機 `External Camera Mount` 進行 FP/TP 高光影遙控接管並釋放交還（驗證 `AC-003`, `AC-008`, `AC-014`, `AC-016`, `AC-028`）；任意修改或斷開客戶端表現計算，服務端 `state_hash` 零變化。
 
 ### 階段 2.3：雙軌聲音模擬（空間音頻表現 LOD × 內核聲學/水聲感知）
 - **交付物**：

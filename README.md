@@ -45,6 +45,7 @@ cargo test --workspace
 - [通信承載、數據鏈與信息戰規範（INFO_WAR_AND_COMMS）](docs/design/INFO_WAR_AND_COMMS.md) — 物理通信承載與邏輯 TDL 三層分離、EMCON、誘餌、PNT 拒止漂移與驗證基準。
 - [多戰爭層級操作與 UX 規範（UX_AND_MULTI_ECHELON_OPS）](docs/design/UX_AND_MULTI_ECHELON_OPS.md) — 四級戰爭層級 UX 矩陣、「警報→下鑽→接管→返回」書籤閉環、只讀凍幀、實時 LOS 測距與雙語熱切換。
 - [核心專業術語英繁對照字典（TERMINOLOGY_ZH_TW）](docs/design/TERMINOLOGY_ZH_TW.md) — 全系統 60+ 項工程標識、標準繁體中文譯名與物理/架構邊界唯一權威字典。
+- [多域戰鬥單位譜系、軍標字典與 3D 資產規範（COMBAT_UNITS_AND_3D_ASSETS）](docs/design/COMBAT_UNITS_AND_3D_ASSETS.md) — 空/地/海/潛/天/IHL 完整戰鬥與保障單位譜系、`WRA` 授權矩陣契約、統一 `function_code` 字典、`glTF <-> FLU` 座標規範與 `A0–A5` 純表演活動節點標準。
 
 ### 2. 系統架構、領域模型與驗證基準（`docs/architecture/`）
 - [系統架構與整體技術基線（ARCHITECTURE）](docs/architecture/ARCHITECTURE.md) — C/S 雙進程邊界、單向依賴 DAG、分層訂閱同步與技術選型。

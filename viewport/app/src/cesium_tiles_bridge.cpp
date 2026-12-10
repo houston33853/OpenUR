@@ -799,10 +799,20 @@ struct CesiumTilesetBridge::Impl {
     }
 };
 
-CesiumTilesetBridge::CesiumTilesetBridge(
+CesiumTilesetBridge::CesiumTilesetBridge(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+AbiStatus CesiumTilesetBridge::create_abi(
     const TilesetSourceConfig& config,
-    TileRendererCallbacks callbacks)
-    : impl_(std::make_unique<Impl>(config, std::move(callbacks))) {}
+    TileRendererCallbacks callbacks,
+    std::unique_ptr<CesiumTilesetBridge>& out_bridge,
+    std::string& out_error) noexcept {
+    // `Impl` construction validates `TilesetSourceConfig` and may throw (`FIL-03`): translate inside this dylib.
+    return run_abi_boundary(out_error, [&]() {
+        auto impl = std::make_unique<Impl>(config, std::move(callbacks));
+        out_bridge.reset(new CesiumTilesetBridge(std::move(impl)));
+    });
+}
 
 CesiumTilesetBridge::~CesiumTilesetBridge() = default;
 

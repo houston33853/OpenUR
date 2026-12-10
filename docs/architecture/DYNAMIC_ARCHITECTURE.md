@@ -23,12 +23,12 @@ flowchart TB
     end
 
     subgraph Client["viewport 進程 (C++20 純表演表現層)"]
-        C_NET["QUIC 客戶端接收/發送執行緒"]
+        C_NET["QUIC 雙通道隔離庫 our_quic_net (ngtcp2 + OpenSSL3 + Protobuf)"]
         C_ASSET["異步資源工作池 (Cesium Native + M5 HTTP Range + KTX2 解碼)"]
         C_RENDER["主渲染執行緒 (Google Filament + f64 相機相對矩陣 + RmlUi)"]
-        C_NET -->|"ObservedState / FactEvent / ReplayFrame"| C_RENDER
+        C_NET -->|"ServerWelcome.template_catalog / StateFrame / FactEvent"| C_RENDER
         C_ASSET -->|"就緒網格 / 貼圖 / 回退 A0-A1 狀態"| C_RENDER
-        C_RENDER -->|"Command / ControlInput"| C_NET
+        C_RENDER -->|"Subscription / CommandEnvelope"| C_NET
     end
 
     S_NET <-->|"proto/ QUIC Stream + Datagram"| C_NET

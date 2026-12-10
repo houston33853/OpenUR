@@ -261,6 +261,7 @@ function(our_enable_strict_warnings TARGET_NAME)
 endfunction()
 
 add_subdirectory(cmake/cesium_bridge)
+add_subdirectory(cmake/quic_bridge)
 
 set(OUR_OFFLINE_EARTH_DIR "${CMAKE_CURRENT_BINARY_DIR}/offline_earth_3dtiles")
 set(OUR_OFFLINE_EARTH_TILESET_JSON "${OUR_OFFLINE_EARTH_DIR}/tileset.json")
@@ -293,6 +294,7 @@ target_compile_definitions(our_viewport_core PUBLIC
 target_link_libraries(our_viewport_core PUBLIC
     our_filament_sdk
     our_cesium_tiles
+    our_quic_net
     rmlui_core
     rmlui_debugger
     our_rmlui_platform_sdl
@@ -333,4 +335,17 @@ our_enable_strict_warnings(our_viewport_cesium_globe_test)
 add_test(
     NAME cesium_globe_tiles_test
     COMMAND our_viewport_cesium_globe_test
+)
+
+add_executable(our_viewport_quic_bridge_test app/tests/quic_dual_channel_bridge_test.cpp)
+target_link_libraries(our_viewport_quic_bridge_test PRIVATE our_viewport_core)
+target_compile_definitions(our_viewport_quic_bridge_test PRIVATE
+    OUR_WORKSPACE_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/.."
+    OUR_QUIC_NET_LIB_PATH="$<TARGET_FILE:our_quic_net>"
+)
+our_enable_strict_warnings(our_viewport_quic_bridge_test)
+
+add_test(
+    NAME quic_dual_channel_bridge_test
+    COMMAND our_viewport_quic_bridge_test
 )
