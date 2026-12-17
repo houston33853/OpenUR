@@ -107,6 +107,7 @@ action = "ReturnToBase"
 
 [templates.presentation_spec]
 proxy_box_half_extents_m = [2.4, 3.8, 0.6]
+glb_asset_hash = "c447770d60866e857776cb9590249b7686315ac306d77ead0a0db701af427c49"
 audio_profile_id = "audio_light_prop_uav"
 
 [templates.presentation_spec.symbol]
@@ -228,6 +229,7 @@ allow_remote_takeover = true
 
 [templates.presentation_spec]
 proxy_box_half_extents_m = [2.6, 4.2, 0.7]
+glb_asset_hash = "519f9af10330b35d5cf067eee8585cd7c998a942750d68529cd0c75a0350310a"
 
 [templates.presentation_spec.symbol]
 pack_id = "app6_std"
@@ -313,6 +315,7 @@ sector_fov_rad = 6.2831855
 
 [templates.presentation_spec]
 proxy_box_half_extents_m = [6.0, 3.2, 4.0]
+glb_asset_hash = "8440c5e37058e7ccd1dcd524900ade9d2ba6012800374b4408ec7c29d75baa3e"
 
 [templates.presentation_spec.symbol]
 pack_id = "app6_std"
@@ -346,6 +349,7 @@ active_emitter = true
 
 [templates.presentation_spec]
 proxy_box_half_extents_m = [8.0, 8.0, 12.0]
+glb_asset_hash = "5d16a6c4f09c129df2906b1e8dcf8c5a3c38d1ec7c920932f30a3291466fc3be"
 
 [templates.presentation_spec.symbol]
 pack_id = "app6_std"
@@ -374,6 +378,7 @@ bounding_radius_m = 55.0
 
 [templates.presentation_spec]
 proxy_box_half_extents_m = [45.0, 30.0, 16.0]
+glb_asset_hash = "edccbbf605bffcbb3d81a7770a6c23dd0757e57b1a82fba1e159c96eb0fa2a8e"
 
 [templates.presentation_spec.symbol]
 pack_id = "app6_std"

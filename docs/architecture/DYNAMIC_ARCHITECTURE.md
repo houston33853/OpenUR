@@ -199,34 +199,42 @@ flowchart LR
 
 ---
 
-### 3.6 3D 表現視口單幀流水線：`Cesium` 異步流送與 `RmlUi DataModel` 正交疊加時序（`2.1a.2–2.1a.3`）
+### 3.6 3D 表現視口單幀流水線：雙通道 QUIC、四頻時鐘、`f64` 浮點原點、`M5` 惰性流送與 `RmlUi` 正交合成時序（`2.1a–2.1b`）
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor User as 鍵鼠操作 / F12 面板交互
     participant SDL as SDL2 Event & HiDPI
-    participant Rml as RmlUiFilamentBridge (UI View)
-    participant Globe as PlanetaryGlobeScene (3D View)
-    participant Cesium as CesiumTilesetBridge (our_cesium_tiles)
+    participant Hud as ViewportHudController & RmlUi
+    participant Coord as ViewportNetworkCoordinator (Mediator)
+    participant Quic as QuicSessionBridge (C_NET our_quic_net)
+    participant State as ViewportSessionState (Four Clocks)
+    participant Globe as PlanetaryGlobeScene & DynamicEntityLayer
+    participant Stream as Cesium & UnitAssetStreamBridge (our_cesium_tiles)
     participant Filament as FilamentContext (Metal / Vulkan)
 
-    User->>SDL: 鼠標點擊/拖拽/滾輪/鍵盤
-    SDL->>Rml: process_sdl_event(按 drawable/logical 縮放座標)
-    alt F12 隱藏 HUD
-        Rml->>Rml: clear_interaction_state() 清除 hover 與 focus
-    else HUD 捕獲鼠標/鍵盤
-        Rml-->>Globe: propagate=false (阻斷 3D 相機誤觸發)
+    User->>SDL: 鼠標點擊/拖拽/滾輪/熱鍵 (Space / [/] / P / F / R / F12)
+    SDL->>Hud: process_sdl_event(按 drawable/logical 縮放座標)
+    alt HUD 捕獲交互或觸發 net_cmd
+        Hud->>Coord: consume_pending_net_cmd(Pause / 1x..16x / Freeze / Retry AC-030)
+        Coord->>Quic: 非阻塞入隊 SetTimeScaleCmd (或不阻斷 C_NET 本地凍幀)
     else 未命中 UI 元素
-        SDL->>Globe: 更新經緯度/距離/俯仰角 (f64)
+        SDL->>Globe: 更新 WGS84 鏡頭錨點/斜距/俯仰角 (f64)
     end
 
-    Globe->>Cesium: compute_camera_frustum_and_apply() + update()
-    Cesium-->>Globe: Worker 執行 glTF 解碼/質心重定基 + 主線程零迴圈上傳 Vertex/Index/Texture
-    Globe->>Filament: 更新相機相對 f64->f32 Transform 與動態 [near_m, far_m]
+    Coord->>Quic: drain_inbound() O(1) 交換可靠 Stream 與 56B StateFrame
+    Quic-->>State: ingest_network_batch() + advance_clocks(dt_real_sec)
+    Coord->>Quic: 按鏡頭高度/斜距節流發送 WireSubscriptionUpdate(Strategic..Unit + AOI)
+    Coord->>Globe: sync_session_entities(State) [若啟用 F 跟隨則先鎖定單位最新 ECEF]
+    Globe->>Stream: drain_completed() 消費已於工作線程打包好切線的 PBR .glb 與 3D Tiles
+    Globe->>Filament: CPU f64 (pos_ecef - eye_ecef) -> mat4f 單次提交 (A0/A1/Streaming/A2..A5)
+    Globe-->>State: update_asset_streaming_telemetry(A0..A5 + M5 LRU + AC-030)
 
-    Rml->>Rml: flush_deferred_destructions(frame_seq >= ready_after_frame)
-    Rml->>Rml: Context::Update() (DataModel 響應式同步) + Context::Render() (ui_rmlui.filamat)
+    opt 達 12 Hz 節流週期或 AC-030 / DISCONNECTED 告警跳變
+        State-->>Hud: poll_throttled_ui_summary() -> DirtyAllVariables()
+    end
+    Hud->>Hud: flush_deferred_destructions() + Context::Update() + Context::Render()
     Filament->>Filament: render_views({globe.view(), hud.view()}) 雙 View 正交合成
 ```
 

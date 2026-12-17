@@ -532,11 +532,14 @@ public:
     static std::unique_ptr<QuicSessionBridge> connect_local_autolaunch(
         const std::filesystem::path& server_bin_path,
         const std::optional<std::filesystem::path>& scenario_path = std::nullopt,
-        std::string client_id = "our-viewport-local") {
+        std::string client_id = "our-viewport-local",
+        std::string auth_token = {}) {
         std::unique_ptr<QuicSessionBridge> out;
         std::string err;
         throw_if_abi_error(
-            connect_local_autolaunch_abi(server_bin_path, scenario_path, std::move(client_id), out, err), err);
+            connect_local_autolaunch_abi(
+                server_bin_path, scenario_path, std::move(client_id), std::move(auth_token), out, err),
+            err);
         return out;
     }
 
@@ -549,6 +552,7 @@ public:
         const std::filesystem::path& server_bin_path,
         const std::optional<std::filesystem::path>& scenario_path,
         std::string client_id,
+        std::string auth_token,
         std::unique_ptr<QuicSessionBridge>& out_bridge,
         std::string& out_error) noexcept;
 

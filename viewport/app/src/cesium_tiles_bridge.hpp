@@ -88,6 +88,8 @@ struct CpuDecodedPrimitive {
     bool double_sided = false;
     /// Index into `CpuDecodedTile::images`, or `-1` when untextured.
     std::int32_t base_color_image_index = -1;
+    /// Optional owning glTF node name (populated for articulated combat units: `rotor_*`, `turret_yaw`, `gimbal_*`).
+    std::string node_name;
 };
 
 /// All decoded images and triangle primitives belonging to a single `3D Tiles` glTF payload.
@@ -95,6 +97,42 @@ struct CpuDecodedTile {
     std::vector<CpuRgba8Image> images;
     std::vector<CpuDecodedPrimitive> primitives;
 };
+
+/// Decoded standalone `M5` unit `.glb` payload (`COMBAT_UNITS_AND_3D_ASSETS.md §4`), parsed via
+/// vanilla `CesiumGltfReader` inside `our_cesium_tiles` and mapped into OpenUR `FLU` (`+X` Forward,
+/// `+Y` Left, `+Z` Up) via the proper rotation $R_{\text{gltf}\to\text{FLU}}$ ($\det = +1$).
+struct CpuDecodedUnitGlb {
+    /// Primitives & textures whose `primitive_to_tile_col_major` maps rebased local vertices directly into FLU meters.
+    CpuDecodedTile mesh_payload;
+
+    /// Exact vertex union AABB in raw glTF scene coordinates (`+Y` Up, `+Z` Forward, `+X` Left).
+    float gltf_aabb_min[3] = {0.0f, 0.0f, 0.0f};
+    float gltf_aabb_max[3] = {0.0f, 0.0f, 0.0f};
+
+    /// Exact vertex union AABB and half-extents in OpenUR FLU body meters (`[hx_F, hy_L, hz_U]`).
+    float flu_aabb_min[3] = {0.0f, 0.0f, 0.0f};
+    float flu_aabb_max[3] = {0.0f, 0.0f, 0.0f};
+    float flu_half_extents_m[3] = {0.0f, 0.0f, 0.0f};
+
+    std::uint32_t total_triangle_count = 0;
+    std::vector<std::string> node_names;
+    std::vector<std::string> reader_warnings;
+};
+
+/// Parse and decode a binary `.glb` unit asset buffer using `CesiumGltfReader` (`FIL-03` `noexcept` ABI boundary).
+OUR_CESIUM_BRIDGE_API AbiStatus decode_unit_glb_bytes_abi(
+    const std::uint8_t* data,
+    std::size_t size,
+    CpuDecodedUnitGlb& out_unit,
+    std::string& out_error) noexcept;
+
+/// Inline C++ wrapper throwing `std::invalid_argument` / `std::runtime_error` in the caller's TU (`FIL-03`).
+inline CpuDecodedUnitGlb decode_unit_glb_bytes(const std::uint8_t* data, std::size_t size) {
+    CpuDecodedUnitGlb out;
+    std::string err;
+    throw_if_abi_error(decode_unit_glb_bytes_abi(data, size, out, err), err);
+    return out;
+}
 
 /// Dependency-inverted renderer resource lifecycle hooks driven by `Cesium3DTilesSelection::IPrepareRendererResources`.
 struct TileRendererCallbacks {

@@ -10,6 +10,7 @@
 //   float32 vertex jitter from `28,000 km` orbit down to near-surface terrain.
 
 #include "cesium_tiles_bridge.hpp"
+#include "dynamic_entity_layer.hpp"
 #include "quality_preset.hpp"
 
 #include <cstddef>
@@ -36,7 +37,9 @@ struct PlanetaryCameraState {
     /// Sub-anchor longitude/latitude on the WGS84 ellipsoid (default: 105 deg E, 24 deg N over East Asia / Western Pacific).
     double target_longitude_rad = 1.8325957145940461;
     double target_latitude_rad = 0.41887902047863906;
-    /// Slant range (meters) from the WGS84 surface anchor along the tilted local ENU ray (`250 m .. 28,000,000 m`).
+    /// Target anchor ellipsoidal altitude in meters (`0.0` = WGS84 surface; supports `-12 km` subsurface up to orbital altitude).
+    double target_altitude_m = 0.0;
+    /// Slant range (meters) from the target anchor along the tilted local ENU ray (`0.5 m .. 28,000,000 m`).
     double range_m = 16500000.0;
     /// Local heading (`0 = North`, `+pi/2 = East`).
     double heading_rad = 0.0;
@@ -68,10 +71,15 @@ public:
 
     void resize(std::uint32_t width, std::uint32_t height);
     void set_camera_state(const PlanetaryCameraState& camera_state);
+    void apply_initial_camera_hint(const WireInitialCameraHint& hint, double tilt_rad = 0.65);
     void set_sun_state(const PlanetarySunState& sun_state);
     PresetSwitchMetrics set_quality_preset(
         GraphicsQualityPreset preset,
         bool flush_and_measure_first_frame = false);
+
+    /// Single Canonical Entry synchronizing presented dynamic entities & clusters from `ViewportSessionState`
+    /// against current `eye_ecef_` and writing back `M5` / `A0–A5` / `AC-030` telemetry.
+    void sync_session_entities(ViewportSessionState& session_state);
 
     /// Tick async `3D Tiles 1.1` selection/loading and update camera-relative `TransformManager` matrices.
     TilesetFrameStats tick_and_update(float delta_time_sec);
@@ -84,10 +92,13 @@ public:
     [[nodiscard]] const PlanetarySunState& sun_state() const noexcept { return sun_state_; }
     [[nodiscard]] GraphicsQualityPreset quality_preset() const noexcept { return quality_preset_; }
     [[nodiscard]] const TilesetFrameStats& last_tileset_stats() const noexcept { return last_stats_; }
+    [[nodiscard]] EcefVec3 camera_eye_ecef() const noexcept { return eye_ecef_; }
     [[nodiscard]] double camera_ellipsoidal_height_m() const noexcept { return eye_height_m_; }
     [[nodiscard]] std::size_t active_gpu_tile_count() const noexcept { return active_gpu_tile_count_; }
     [[nodiscard]] std::size_t active_gpu_primitive_count() const noexcept { return active_gpu_primitive_count_; }
     [[nodiscard]] std::size_t active_scene_entity_count() const noexcept { return active_scene_tiles_.size(); }
+    [[nodiscard]] DynamicEntityLayer& dynamic_entities() noexcept { return *dynamic_entities_; }
+    [[nodiscard]] const DynamicEntityLayer& dynamic_entities() const noexcept { return *dynamic_entities_; }
 
 private:
     struct GpuTileResource;
@@ -117,6 +128,7 @@ private:
     filament::Texture* fallback_white_texture_ = nullptr;
 
     std::unique_ptr<CesiumTilesetBridge> tileset_bridge_;
+    std::unique_ptr<DynamicEntityLayer> dynamic_entities_;
     std::vector<VisibleTileEntry> scratch_visible_tiles_;
     std::unordered_set<GpuTileResource*> active_scene_tiles_;
     TilesetFrameStats last_stats_{};

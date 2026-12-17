@@ -8,7 +8,7 @@
 
 | 通道類型 | QUIC 承載方式 | 編碼格式 | 承載內容與背壓規則 |
 |---|---|---|---|
-| **可靠全序控制/事件通道** | QUIC Bidirectional `Stream` | **Protobuf (`our_protocol.proto`)** | `ClientHello`、`ServerWelcome`、`SubscriptionUpdate`、`CommandEnvelope`、`FactEventBatch`、`ControlLeaseAck`、`ObservedSnapshotBatch`、`ReplayStatusAck`、`ForkSessionAck`。<br>*背壓*：超過安全水位時觸發 `Snapshot Resync`。 |
+| **可靠全序控制/事件通道** | QUIC Bidirectional `Stream` | **Protobuf (`our_protocol.proto`)** | `ClientHello`、`ServerWelcome`（含統一表現元數據 `initial_camera` 與 `template_catalog`，對 `OnboardAI` 席位物理剝離）、`SubscriptionUpdate`、`CommandEnvelope`、`FactEventBatch`、`ControlLeaseAck`、`ObservedSnapshotBatch`、`TacticalGraphicBatch`、`TimeScaleSync`、`ReplayStatusAck`、`ForkSessionAck`。<br>*背壓*：超過安全水位時觸發 `Snapshot Resync`。 |
 | **高頻批量運動狀態通道** | QUIC Unreliable `Datagram` | **固定小端緊湊二進位 (`StateFrame`)** | 僅傳輸視窗內已授權實體的實時位置、速度、四元數姿態與狀態掩碼。<br>*背壓*：隊列滿時直接丟棄舊報文，絕不排隊阻塞。 |
 
 ---
@@ -65,4 +65,6 @@
 
 1. **編譯期斷言**：Rust 側（`std::mem::size_of` / `offset_of!`）與 C++20 側（`static_assert(sizeof(UnitMotionRecord) == 56)`）必須鎖死結構尺寸與偏移量。
 2. **黃金字節樣本測試**：`proto/` 變更時，CI 必須自動跑通「Rust 寫出二進位樣本 → C++20 與 Python `struct.unpack('<Qdddfff4hI', ...)` 讀取比對」與 Protobuf 往返編解碼黃金樣本測試，零誤差方可合併。
-3. **安全邊界**：下行 `UnitMotionRecord.track_or_entity_id` 與 `ObservedEntity.track_or_entity_id` 必須經 `TrackTable` 投影；`InfoKind != ACTUAL` 時嚴禁填入真實 `EntityId`。
+3. **安全邊界**：
+   - 下行 `UnitMotionRecord.track_or_entity_id` 與 `ObservedEntity.track_or_entity_id` 必須經 `TrackTable` 投影；`InfoKind != ACTUAL && InfoKind != REPORTED` 時嚴禁填入真實 `EntityId` 及 `asset_template_hash`（`AC-027`）。
+   - `ServerWelcome.template_catalog`（`TemplatePresentationMeta`）僅下發 32B `template_hash`、`proxy_box_half_extents_m`、`glb_asset_hash` 與軍標/掛點元數據，重型 `.glb / KTX2` 二進位資產一律走帶外 `M5` `HTTP 206 Range` 內容尋址拉取，禁止塞入 QUIC 會話通道。

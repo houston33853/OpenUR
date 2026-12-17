@@ -24,13 +24,16 @@ cargo run -p our-schema --bin our-schema-check -- --print-hashes \
   crates/our-schema/examples/starter_catalog.toml \
   scenarios/joint_sandbox_demo.toml
 
-# 2. 構建無頭權威服務端並啟動 2D 雙語戰場態勢沙盤（自動拉起本地 QUIC 房間，默認繁中介面）
-cargo build -p our-session-net --bin our-server && \
-cargo run -p our-debug-2d -- --local-mode --scenario scenarios/joint_sandbox_demo.toml
+# 2. 構建無頭權威服務端並啟動 3D 行星級戰術視口（或 2D 雙語態勢沙盤）
+cargo build --release -p our-session-net --bin our-server
+cmake -S viewport --preset release && cmake --build viewport/build/release -j
+./viewport/build/release/our-viewport --local-mode --scenario scenarios/joint_sandbox_demo.toml
+# （或啟動第一期純 Rust 2D 態勢沙盤：cargo run -p our-debug-2d -- --local-mode --scenario scenarios/joint_sandbox_demo.toml）
 
-# 3. 執行全工作區靜態檢查與自動化驗收測試套件
+# 3. 執行全工作區 Rust 與 C++20 無頭離屏自動化驗收測試套件
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+ctest --test-dir viewport/build/release --output-on-failure
 ```
 
 ---
@@ -44,21 +47,21 @@ cargo test --workspace
 - [戰爭模擬沙盤策劃全景腦圖（FUNCTIONAL_MINDMAP）](docs/design/FUNCTIONAL_MINDMAP.md) — 剝離技術實現細節的八大業務策劃支柱腦圖。
 - [通信承載、數據鏈與信息戰規範（INFO_WAR_AND_COMMS）](docs/design/INFO_WAR_AND_COMMS.md) — 物理通信承載與邏輯 TDL 三層分離、EMCON、誘餌、PNT 拒止漂移與驗證基準。
 - [多戰爭層級操作與 UX 規範（UX_AND_MULTI_ECHELON_OPS）](docs/design/UX_AND_MULTI_ECHELON_OPS.md) — 四級戰爭層級 UX 矩陣、「警報→下鑽→接管→返回」書籤閉環、只讀凍幀、實時 LOS 測距與雙語熱切換。
-- [核心專業術語英繁對照字典（TERMINOLOGY_ZH_TW）](docs/design/TERMINOLOGY_ZH_TW.md) — 全系統 60+ 項工程標識、標準繁體中文譯名與物理/架構邊界唯一權威字典。
+- [核心專業術語英繁對照字典（TERMINOLOGY_ZH_TW）](docs/design/TERMINOLOGY_ZH_TW.md) — 全系統 70+ 項工程標識、標準繁體中文譯名與物理/架構邊界唯一權威字典。
 - [多域戰鬥單位譜系、軍標字典與 3D 資產規範（COMBAT_UNITS_AND_3D_ASSETS）](docs/design/COMBAT_UNITS_AND_3D_ASSETS.md) — 空/地/海/潛/天/IHL 完整戰鬥與保障單位譜系、`WRA` 授權矩陣契約、統一 `function_code` 字典、`glTF <-> FLU` 座標規範與 `A0–A5` 純表演活動節點標準。
 
 ### 2. 系統架構、領域模型與驗證基準（`docs/architecture/`）
 - [系統架構與整體技術基線（ARCHITECTURE）](docs/architecture/ARCHITECTURE.md) — C/S 雙進程邊界、單向依賴 DAG、分層訂閱同步與技術選型。
 - [靜態領域建模、類圖與數據結構（DOMAIN_AND_DATA_MODEL）](docs/architecture/DOMAIN_AND_DATA_MODEL.md) — 7 大限界上下文、三層開放組件化 ECS 類圖、多通道作用/彈道/AOE/`CoverageMerge` 與想定模型。
 - [動態架構、確定性流水線與狀態機（DYNAMIC_ARCHITECTURE）](docs/architecture/DYNAMIC_ARCHITECTURE.md) — 進程執行緒無鎖拓撲、單步 8 階段流水線、`ControlSlot` 降級狀態機與導演干預收斂規範。
-- [設計權衡、踩坑教訓與驗證基準（DESIGN_RATIONALE_AND_VERIFICATION）](docs/architecture/DESIGN_RATIONALE_AND_VERIFICATION.md) — 協議/渲染/i18n 權衡、20 條實戰經驗與血淚教訓、全模組自動化測試設計矩陣。
+- [設計權衡、踩坑教訓與驗證基準（DESIGN_RATIONALE_AND_VERIFICATION）](docs/architecture/DESIGN_RATIONALE_AND_VERIFICATION.md) — 協議/渲染/i18n/資產流送權衡、35 條實戰經驗與血淚教訓、全模組自動化測試設計矩陣。
 - [多期演進路線與驗收標準（ROADMAP）](docs/architecture/ROADMAP.md) — 一至三期各階段目標與可自動化檢驗的出口標準（Exit Criteria）。
 
 ### 3. 專題規範與運維運作（`docs/`）
 - [戰術教學演示、簡報視覺與復盤講評規範（BRIEFING_AND_VISUAL_PEDAGOGY）](docs/BRIEFING_AND_VISUAL_PEDAGOGY.md) — 圖地分離暗色底圖、「軍標↔編制」雙層聯動樹、射界扇形錐、3D 交戰包線球冠（WEZ）、章節書籤與溯源聲明徽標。
 - [作戰想定編排、演練導調與無頭評測規範（SCENARIO_AND_DIRECTOR_OPS）](docs/SCENARIO_AND_DIRECTOR_OPS.md) — `Catalog` vs `Scenario` 零硬編碼分離規範、8 維權限演練席位矩陣、導演干預確定性審計與多維評估卡。
 - [部署、配置、運維與 CLI 使用手冊（OPERATIONS_AND_CONFIG）](docs/OPERATIONS_AND_CONFIG.md) — 單機/專屬房拓撲、`our-schema-check` / `our-server` / `our-debug-2d` / `our-viewport` 命令手冊、[server.example.toml](config/server.example.toml) 配置、雙軌緩存與遙測端點。
-- [第三方依賴治理、問題發現與上游改進（UPSTREAM_DEPENDENCIES）](docs/UPSTREAM_DEPENDENCIES.md) — 100% 原生（Vanilla）依賴引入清冊、`our_cesium_tiles` 符號隔離邊界，以及 `RmlUi 6.2` / `Cesium Native` / `Filament` 實證缺陷與上游 PR 改進建議。
+- [第三方依賴治理、問題發現與上游改進（UPSTREAM_DEPENDENCIES）](docs/UPSTREAM_DEPENDENCIES.md) — 100% 原生（Vanilla）依賴引入清冊、`our_cesium_tiles` / `our_quic_net` 雙共享庫符號白名單與 `FIL-03` 零異常邊界，以及 `RmlUi 6.2` / `Cesium Native` / `Filament` 實證缺陷與上游 PR 改進建議。
 
 ### 4. 核心代碼與數據模組（Module Root READMEs）
 - [M1 `our-spatial`](crates/our-spatial/README.md) — 確定性 `f64` ECEF/LLA/ENU 座標基元、10 萬點 3D BVH、二階運動學、`.ourdem` 瓦片、四叉樹 LOS 與 `PolygonBooleanUnion` 範圍合併。
@@ -66,7 +69,7 @@ cargo test --workspace
 - [M3 `our-sim-kernel`](crates/our-sim-kernel/README.md) — 單寫者 8 階段確定性內核、多跳中繼、`ControlSlot` 租約降級、PNT 漂移、防洩漏 `TrackTable`、8 通道作用與 `WorldSnapshot`。
 - [M4a `our-session-net`](crates/our-session-net/README.md) — QUIC 雙通道房間網路、56B `StateFrame`、8 維權限 ACL、`AC-027` 防洩漏投影、背壓重同步與無頭 `our-server`。
 - [M4b `our-debug-2d`](crates/our-debug-2d/README.md) — 純 Rust `egui` 雙語 2D 態勢沙盤（組合軍標、`CoverageMerge` 渲染、只讀凍幀、警報下鑽閉環、遙控接管與導演干預）。
-- [M6 `our-viewport` (`viewport/`)](viewport/README.md) — C++20 + `Google Filament v1.81.1`（Metal / Vulkan）+ `Cesium Native v0.67.0`（WGS84 `OGC 3D Tiles 1.1`）+ 單一 `RmlUi 6.2` 聲明式介面視口（`2.1a.0–2.1a.3`，含 3 項離屏 CTest 與性能基準驗證）。
+- [M6 `our-viewport` (`viewport/`)](viewport/README.md) — C++20 + `Google Filament v1.81.1`（Metal / Vulkan）+ `Cesium Native v0.67.0`（`1:1` WGS84 `OGC 3D Tiles 1.1`）+ 單一 `RmlUi 6.2` `12 Hz` 聲明式聯網態勢 HUD + `our_quic_net` 雙通道 QUIC、四頻解耦 `ViewportSessionState`、`f64 Floating Origin` 動態實體 `A0–A5` 狀態機與 `M5` 異步 `HTTP 206 Range` / 單飛去重 / `DiskAssetLruCache`（`2.1a.0–2.1b.3` 全線完成，含 9 項自動化 CTest）。
 - [M7a `our-replay-sdk`](crates/our-replay-sdk/README.md) — 有界 `RollingReplayBuffer` 檢查點環、獨立 `ReplayTime` 只讀回放游標、戰術章節索引與無頭時間旅行 `Fork` 內核。
 - [M7b `our-agent-sdk`](crates/our-agent-sdk/README.md) — 同構支援 `OnboardAI` 與 `SimulatedOperatorAI` 的異步外部策略 Agent SDK（`< 50` 行範例、策略耦合活性看門狗與硬體協議物理隔離）。
 - [Python Agent SDK `sdk/python`](sdk/python/README.md) — 與 Rust SDK 同構的純異步 Python QUIC Agent SDK（`aioquic`、證書 SHA-256 釘扎、`< 50` 行範例、跨語言故障注入驗證）。

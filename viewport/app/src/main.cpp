@@ -5,9 +5,9 @@
 #include "planetary_globe_scene.hpp"
 #include "quality_preset.hpp"
 #include "rmlui_filament_bridge.hpp"
+#include "viewport_hud_controller.hpp"
+#include "viewport_network_coordinator.hpp"
 
-#include <RmlUi/Core/DataModelHandle.h>
-#include <RmlUi/Core/Variant.h>
 #include <SDL.h>
 
 #include <algorithm>
@@ -20,7 +20,7 @@
 #include <iomanip>
 #include <iostream>
 #include <numbers>
-#include <sstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -30,8 +30,8 @@
 namespace {
 
 constexpr double kPi = std::numbers::pi_v<double>;
-constexpr double kRadToDeg = 180.0 / kPi;
 constexpr double kDegToRad = kPi / 180.0;
+constexpr double kOfflineUiRefreshIntervalSec = 1.0 / 12.0; // 12 Hz UI telemetry throttle (`REQUIREMENTS.md §6.1`)
 
 enum class ActiveStage : std::uint8_t {
     PlanetaryGlobe = 0,
@@ -40,6 +40,7 @@ enum class ActiveStage : std::uint8_t {
 };
 
 struct CliOptions {
+    std::filesystem::path argv0{};
     std::uint32_t width = 1280;
     std::uint32_t height = 800;
     std::uint32_t headless_frames = 0;
@@ -55,6 +56,7 @@ struct CliOptions {
     bool animate_instances = true;
     bool benchmark_presets = false;
     std::filesystem::path dump_ppm_path{};
+    our::viewport::ViewportNetworkConfig net{};
 };
 
 ActiveStage parse_stage(std::string_view raw) {
@@ -113,6 +115,9 @@ our::viewport::TilesetSourceConfig resolve_tileset_source(const CliOptions& opts
 
 CliOptions parse_cli(int argc, char** argv) {
     CliOptions opts;
+    if (argc > 0 && argv != nullptr && argv[0] != nullptr) {
+        opts.argv0 = std::filesystem::path(argv[0]);
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         auto require_next = [&](const char* flag) -> std::string_view {
@@ -147,16 +152,48 @@ CliOptions parse_cli(int argc, char** argv) {
         } else if (arg == "--benchmark-presets") {
             opts.benchmark_presets = true;
         } else if (arg == "--headless-frames") {
-            opts.headless_frames = static_cast<std::uint32_t>(std::stoul(std::string(require_next("--headless-frames"))));
+            opts.headless_frames =
+                static_cast<std::uint32_t>(std::stoul(std::string(require_next("--headless-frames"))));
         } else if (arg == "--max-frames") {
-            opts.max_window_frames = static_cast<std::uint32_t>(std::stoul(std::string(require_next("--max-frames"))));
+            opts.max_window_frames =
+                static_cast<std::uint32_t>(std::stoul(std::string(require_next("--max-frames"))));
         } else if (arg == "--dump-ppm") {
             opts.dump_ppm_path = std::filesystem::path(require_next("--dump-ppm"));
+        } else if (arg == "--local-mode") {
+            opts.net.local_mode = true;
+        } else if (arg == "--server-bin") {
+            opts.net.server_bin_path = std::filesystem::path(require_next("--server-bin"));
+        } else if (arg == "--scenario") {
+            opts.net.scenario_path = std::filesystem::path(require_next("--scenario"));
+        } else if (arg == "--connect") {
+            opts.net.connect_endpoint = std::string(require_next("--connect"));
+        } else if (arg == "--server-name") {
+            opts.net.server_name = std::string(require_next("--server-name"));
+        } else if (arg == "--cert-sha256") {
+            opts.net.cert_sha256_hex = std::string(require_next("--cert-sha256"));
+        } else if (arg == "--ca-pem") {
+            opts.net.ca_pem_path = std::filesystem::path(require_next("--ca-pem"));
+        } else if (arg == "--faction") {
+            opts.net.expected_faction_id =
+                static_cast<std::uint32_t>(std::stoul(std::string(require_next("--faction"))));
+        } else if (arg == "--token") {
+            opts.net.auth_token = std::string(require_next("--token"));
+        } else if (arg == "--asset-base-url") {
+            opts.net.asset_base_url = std::string(require_next("--asset-base-url"));
+        } else if (arg == "--asset-cache-dir") {
+            opts.net.asset_cache_dir = std::filesystem::path(require_next("--asset-cache-dir"));
+        } else if (arg == "--asset-cache-quota-mb") {
+            opts.net.asset_cache_quota_mb =
+                static_cast<std::uint64_t>(std::stoull(std::string(require_next("--asset-cache-quota-mb"))));
         } else if (arg == "--help" || arg == "-h") {
             std::cout
                 << "Usage: our-viewport [--width W] [--height H] [--backend default|metal|vulkan|opengl]\n"
                 << "                    [--scene globe|instanced|calibration] [--quality low|medium|high|ultra]\n"
                 << "                    [--tileset-url <url|path>] [--ion-asset <id> --ion-token <tok>] [--max-sse <px>]\n"
+                << "                    [--local-mode [--server-bin <path>] [--scenario <path.toml>]]\n"
+                << "                    [--connect <host:port> (--cert-sha256 <64-hex> | --ca-pem <path>) [--server-name <sni>]]\n"
+                << "                    [--token <auth_token>] [--faction <id>]\n"
+                << "                    [--asset-base-url <http(s)://...|file://...|dir>] [--asset-cache-dir <dir>] [--asset-cache-quota-mb <mb>]\n"
                 << "                    [--instances N] [--no-animate] [--benchmark-presets]\n"
                 << "                    [--headless-frames N] [--dump-ppm <file.ppm>] [--max-frames N]\n";
             std::exit(0);
@@ -173,185 +210,34 @@ CliOptions parse_cli(int argc, char** argv) {
     if (opts.max_sse <= 0.0) {
         throw std::invalid_argument("--max-sse must be > 0");
     }
+    if (opts.net.local_mode && !opts.net.connect_endpoint.empty()) {
+        throw std::invalid_argument("--local-mode and --connect are mutually exclusive");
+    }
+    if (!opts.net.is_network_requested()) {
+        if (!opts.net.server_bin_path.empty() || opts.net.scenario_path.has_value() ||
+            !opts.net.cert_sha256_hex.empty() || !opts.net.ca_pem_path.empty() ||
+            !opts.net.auth_token.empty() || opts.net.expected_faction_id.has_value()) {
+            throw std::invalid_argument(
+                "network session flags (--scenario/--server-bin/--cert-sha256/--ca-pem/--token/--faction) "
+                "require --local-mode or --connect <host:port>");
+        }
+    } else {
+        if (opts.stage != ActiveStage::PlanetaryGlobe) {
+            throw std::invalid_argument("--local-mode / --connect requires --scene globe");
+        }
+        if (opts.net.local_mode && (!opts.net.cert_sha256_hex.empty() || !opts.net.ca_pem_path.empty())) {
+            throw std::invalid_argument("--cert-sha256 / --ca-pem are only valid with --connect");
+        }
+        if (!opts.net.local_mode && (!opts.net.server_bin_path.empty() || opts.net.scenario_path.has_value())) {
+            throw std::invalid_argument(
+                "--server-bin / --scenario are only valid with --local-mode (remote --connect rooms load scenarios on our-server)");
+        }
+    }
+    if (opts.net.asset_cache_quota_mb == 0U) {
+        throw std::invalid_argument("--asset-cache-quota-mb must be >= 1");
+    }
     return opts;
 }
-
-std::string fmt_fixed(double v, int precision) {
-    std::ostringstream ss;
-    ss << std::fixed << std::setprecision(precision) << v;
-    return ss.str();
-}
-
-/// Reactive RmlUi `DataModel` controller unifying Engine `F12` Diagnostics across both
-/// Planetary Globe (`2.1a.2`) and Instanced CSM Showcase (`2.1a.1`) stages.
-struct DiagnosticsModelController {
-    Rml::DataModelHandle handle{};
-
-    bool is_globe_mode = true;
-    bool is_instanced_mode = false;
-    bool has_load_error = false;
-    int quality_index = 2;
-
-    std::string backend_name = "Metal";
-    std::string frame_summary = "16.7 ms | 60.0 FPS";
-    std::string wgs84_summary = "-";
-    std::string tiles_summary = "-";
-    std::string stream_summary = "-";
-    std::string instances_summary = "-";
-    std::string pipeline_summary = "-";
-    std::string load_error_text;
-
-    float max_sse = 16.0f;
-    float sun_lon_deg = 128.0f;
-    float sun_lat_deg = 18.0f;
-    float sun_lux = 115000.0f;
-
-    bool animate_instances = true;
-    float showcase_sun_elev = 38.0f;
-    float showcase_sun_azim = -40.0f;
-    float showcase_dist_m = 82.0f;
-
-    std::string max_sse_text = "16.0";
-    std::string sun_lon_text = "128";
-    std::string sun_lat_text = "18.0";
-    std::string sun_lux_text = "115k";
-    std::string showcase_elev_text = "38";
-    std::string showcase_azim_text = "-40";
-    std::string showcase_dist_text = "82";
-
-    int pending_quality = -1;
-    int pending_camera_preset = -1;
-
-    void bind_to_bridge(our::viewport::RmlUiFilamentBridge& hud, const std::string& active_backend) {
-        backend_name = active_backend;
-        auto ctor = hud.create_data_model("diagnostics");
-
-        ctor.Bind("is_globe_mode", &is_globe_mode);
-        ctor.Bind("is_instanced_mode", &is_instanced_mode);
-        ctor.Bind("has_load_error", &has_load_error);
-        ctor.Bind("quality_index", &quality_index);
-
-        ctor.Bind("backend_name", &backend_name);
-        ctor.Bind("frame_summary", &frame_summary);
-        ctor.Bind("wgs84_summary", &wgs84_summary);
-        ctor.Bind("tiles_summary", &tiles_summary);
-        ctor.Bind("stream_summary", &stream_summary);
-        ctor.Bind("instances_summary", &instances_summary);
-        ctor.Bind("pipeline_summary", &pipeline_summary);
-        ctor.Bind("load_error_text", &load_error_text);
-
-        ctor.Bind("max_sse", &max_sse);
-        ctor.Bind("sun_lon_deg", &sun_lon_deg);
-        ctor.Bind("sun_lat_deg", &sun_lat_deg);
-        ctor.Bind("sun_lux", &sun_lux);
-
-        ctor.Bind("animate_instances", &animate_instances);
-        ctor.Bind("showcase_sun_elev", &showcase_sun_elev);
-        ctor.Bind("showcase_sun_azim", &showcase_sun_azim);
-        ctor.Bind("showcase_dist_m", &showcase_dist_m);
-
-        ctor.Bind("max_sse_text", &max_sse_text);
-        ctor.Bind("sun_lon_text", &sun_lon_text);
-        ctor.Bind("sun_lat_text", &sun_lat_text);
-        ctor.Bind("sun_lux_text", &sun_lux_text);
-        ctor.Bind("showcase_elev_text", &showcase_elev_text);
-        ctor.Bind("showcase_azim_text", &showcase_azim_text);
-        ctor.Bind("showcase_dist_text", &showcase_dist_text);
-
-        ctor.BindEventCallback(
-            "set_quality",
-            [this](Rml::DataModelHandle /*h*/, Rml::Event& /*ev*/, const Rml::VariantList& args) {
-                if (!args.empty()) {
-                    pending_quality = args[0].Get<int>(2);
-                }
-            });
-
-        ctor.BindEventCallback(
-            "fly_preset",
-            [this](Rml::DataModelHandle /*h*/, Rml::Event& /*ev*/, const Rml::VariantList& args) {
-                if (!args.empty()) {
-                    pending_camera_preset = args[0].Get<int>(0);
-                }
-            });
-
-        handle = ctor.GetModelHandle();
-        (void)hud.load_and_show_document("diagnostics.rml");
-    }
-
-    void sync_globe_telemetry(
-        const our::viewport::PlanetaryGlobeScene& globe,
-        const our::viewport::PlanetaryCameraState& cam,
-        float smooth_fps,
-        float smooth_ms,
-        double last_switch_cpu_ms) {
-        const auto& stats = globe.last_tileset_stats();
-        const auto& qspec = our::viewport::get_quality_preset_spec(globe.quality_preset());
-
-        is_globe_mode = true;
-        is_instanced_mode = false;
-        quality_index = static_cast<int>(globe.quality_preset());
-        frame_summary = fmt_fixed(smooth_ms, 2) + " ms | " + fmt_fixed(smooth_fps, 1) + " FPS";
-        wgs84_summary =
-            fmt_fixed(cam.target_longitude_rad * kRadToDeg, 2) + " E, " +
-            fmt_fixed(cam.target_latitude_rad * kRadToDeg, 2) + " N | " +
-            fmt_fixed(globe.camera_ellipsoidal_height_m() / 1000.0, 1) + " km";
-        tiles_summary =
-            std::to_string(stats.tiles_rendered) + " 繪製 / " +
-            std::to_string(stats.tiles_visited) + " 遍歷 / 深度 " +
-            std::to_string(stats.max_depth_visited);
-        stream_summary =
-            fmt_fixed(stats.load_progress_pct, 0) + "% | 快取 " +
-            std::to_string(stats.tiles_loaded_in_cache) + " (" +
-            fmt_fixed(static_cast<double>(stats.total_data_bytes) / (1024.0 * 1024.0), 2) + " MB) | GPU " +
-            std::to_string(globe.active_gpu_tile_count());
-        pipeline_summary =
-            "MSAA " + std::to_string(qspec.msaa_samples) + "x | SSE " +
-            fmt_fixed(globe.maximum_screen_space_error(), 1) + " | 切換 " +
-            fmt_fixed(last_switch_cpu_ms, 3) + " ms";
-
-        has_load_error = (stats.load_error_count > 0);
-        if (has_load_error) {
-            load_error_text =
-                "3D Tiles 載入異常 (" + std::to_string(stats.load_error_count) + "): " + stats.last_load_error;
-        }
-
-        max_sse_text = fmt_fixed(max_sse, 1);
-        sun_lon_text = fmt_fixed(sun_lon_deg, 0);
-        sun_lat_text = fmt_fixed(sun_lat_deg, 1);
-        sun_lux_text = fmt_fixed(sun_lux / 1000.0f, 0) + "k";
-
-        handle.DirtyAllVariables();
-    }
-
-    void sync_showcase_telemetry(
-        const our::viewport::PbrShowcaseScene& scene,
-        float smooth_fps,
-        float smooth_ms,
-        double last_switch_cpu_ms) {
-        const auto& qspec = our::viewport::get_quality_preset_spec(scene.quality_preset());
-
-        is_globe_mode = false;
-        is_instanced_mode = (scene.mode() == our::viewport::SceneMode::InstancedField);
-        has_load_error = false;
-        quality_index = static_cast<int>(scene.quality_preset());
-        frame_summary = fmt_fixed(smooth_ms, 2) + " ms | " + fmt_fixed(smooth_fps, 1) + " FPS";
-        instances_summary =
-            std::to_string(scene.total_instance_count()) + " 實例 (" +
-            std::to_string(scene.instanced_batch_count()) + " GPU 批次, cap=" +
-            std::to_string(scene.max_hw_auto_instances()) + ")";
-        pipeline_summary =
-            "CSM " + std::to_string(qspec.csm_cascades) + "x" +
-            std::to_string(qspec.shadow_map_size) + " | MSAA " +
-            std::to_string(qspec.msaa_samples) + "x | 切換 " +
-            fmt_fixed(last_switch_cpu_ms, 3) + " ms";
-
-        showcase_elev_text = fmt_fixed(showcase_sun_elev, 0);
-        showcase_azim_text = fmt_fixed(showcase_sun_azim, 0);
-        showcase_dist_text = fmt_fixed(showcase_dist_m, 0);
-
-        handle.DirtyAllVariables();
-    }
-};
 
 int run_preset_benchmark(const CliOptions& opts) {
     auto ctx = our::viewport::FilamentContext::create_headless(opts.width, opts.height, opts.backend);
@@ -420,11 +306,16 @@ int run_headless_globe(const CliOptions& opts) {
     const auto tileset_cfg = resolve_tileset_source(opts);
     auto ctx = our::viewport::FilamentContext::create_headless(opts.width, opts.height, opts.backend);
     our::viewport::PlanetaryGlobeScene globe(ctx, opts.width, opts.height, tileset_cfg, opts.quality);
+    our::viewport::ViewportNetworkCoordinator net_coord{};
+    if (opts.net.is_network_requested()) {
+        net_coord.start_and_bind(opts.net, globe, opts.argv0);
+    }
+
     our::viewport::RmlUiFilamentBridge hud(ctx, nullptr, opts.width, opts.height, opts.width, opts.height);
 
     auto cam = globe.camera_state();
     const auto sun = globe.sun_state();
-    DiagnosticsModelController model{};
+    our::viewport::ViewportHudController model{};
     model.max_sse = static_cast<float>(globe.maximum_screen_space_error());
     model.sun_lon_deg = static_cast<float>(sun.subsolar_longitude_deg);
     model.sun_lat_deg = static_cast<float>(sun.subsolar_latitude_deg);
@@ -433,17 +324,28 @@ int run_headless_globe(const CliOptions& opts) {
 
     const std::vector<filament::View*> views{globe.view(), hud.view()};
     for (std::uint32_t f = 0; f + 1U < opts.headless_frames; ++f) {
+        if (net_coord.is_active()) {
+            net_coord.tick(globe, 1.0 / 60.0);
+        }
         const auto stats = globe.tick_and_update(1.0f / 60.0f);
-        if (stats.tiles_rendered == 0 || stats.load_progress_pct < 100.0f) {
+        if (stats.tiles_rendered == 0 || stats.load_progress_pct < 100.0f || net_coord.is_active()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(8));
         }
-        model.sync_globe_telemetry(globe, cam, 60.0f, 16.67f, 0.0);
+        our::viewport::ViewportUiSummary sum{};
+        if (!net_coord.is_active() || net_coord.session_state().poll_throttled_ui_summary(sum)) {
+            const auto* sum_ptr = net_coord.is_active() ? &net_coord.session_state().latest_ui_summary() : nullptr;
+            model.sync_globe_telemetry(globe, cam, &net_coord, sum_ptr, 60.0f, 16.67f, 0.0);
+        }
         hud.update_and_render();
         (void)ctx.render_views(views);
     }
 
+    if (net_coord.is_active()) {
+        net_coord.tick(globe, 1.0 / 60.0);
+    }
     const auto final_stats = globe.tick_and_update(1.0f / 60.0f);
-    model.sync_globe_telemetry(globe, cam, 60.0f, 16.67f, 0.0);
+    const auto* final_sum = net_coord.is_active() ? &net_coord.session_state().latest_ui_summary() : nullptr;
+    model.sync_globe_telemetry(globe, cam, &net_coord, final_sum, 60.0f, 16.67f, 0.0);
     hud.update_and_render();
     const auto captured = ctx.render_and_capture_rgba8(views, opts.width, opts.height);
 
@@ -453,9 +355,12 @@ int run_headless_globe(const CliOptions& opts) {
     std::cout << "Headless globe render complete (" << captured.width << "x" << captured.height
               << ", backend=" << our::viewport::backend_display_name(ctx.active_backend())
               << ", tiles_rendered=" << final_stats.tiles_rendered
+              << ", visible_units=" << globe.dynamic_entities().visible_unit_count()
+              << ", shared_pbr_meshes=" << globe.dynamic_entities().shared_gpu_mesh_count()
               << ", load_progress=" << std::fixed << std::setprecision(1) << final_stats.load_progress_pct << "%"
               << ", quality=" << our::viewport::quality_preset_name(globe.quality_preset())
               << ", rmlui_draws=" << hud.draw_call_count() << ")\n";
+    net_coord.shutdown(&globe);
     return 0;
 }
 
@@ -469,7 +374,7 @@ int run_headless_showcase(const CliOptions& opts) {
 
     const auto cam = our::viewport::OrbitCameraState::default_for_mode(mode);
     const our::viewport::SunLightState sun{};
-    DiagnosticsModelController model{};
+    our::viewport::ViewportHudController model{};
     model.animate_instances = opts.animate_instances;
     model.showcase_sun_elev = sun.elevation_deg;
     model.showcase_sun_azim = sun.azimuth_deg;
@@ -503,10 +408,10 @@ int run_headless_showcase(const CliOptions& opts) {
 
 int run_windowed_globe(const CliOptions& opts) {
     const auto tileset_cfg = resolve_tileset_source(opts);
-    our::viewport::NativeWindowSdl window(
-        "OUR 3D Viewport (2.1a.3 - WGS84 3D Tiles 1.1 + Filament PBR + RmlUi)",
-        opts.width,
-        opts.height);
+    const std::string win_title = opts.net.is_network_requested()
+        ? "OUR 3D Tactical Viewport (2.1b - QUIC Dual-Channel + WGS84 3D Tiles 1.1 + M5 PBR + RmlUi)"
+        : "OUR 3D Viewport (2.1a.3 - WGS84 3D Tiles 1.1 + Filament PBR + RmlUi)";
+    our::viewport::NativeWindowSdl window(win_title.c_str(), opts.width, opts.height);
     auto dims = window.query_dimensions();
 
     auto ctx = our::viewport::FilamentContext::create_windowed(window.native_swap_chain_handle(), opts.backend);
@@ -516,6 +421,12 @@ int run_windowed_globe(const CliOptions& opts) {
         dims.drawable_height,
         tileset_cfg,
         opts.quality);
+
+    our::viewport::ViewportNetworkCoordinator net_coord{};
+    if (opts.net.is_network_requested()) {
+        net_coord.start_and_bind(opts.net, globe, opts.argv0);
+    }
+
     our::viewport::RmlUiFilamentBridge hud(
         ctx,
         window.sdl_window(),
@@ -526,7 +437,7 @@ int run_windowed_globe(const CliOptions& opts) {
 
     auto cam = globe.camera_state();
     auto sun = globe.sun_state();
-    DiagnosticsModelController model{};
+    our::viewport::ViewportHudController model{};
     model.max_sse = static_cast<float>(globe.maximum_screen_space_error());
     model.sun_lon_deg = static_cast<float>(sun.subsolar_longitude_deg);
     model.sun_lat_deg = static_cast<float>(sun.subsolar_latitude_deg);
@@ -537,10 +448,26 @@ int run_windowed_globe(const CliOptions& opts) {
     bool left_dragging = false;
     bool right_dragging = false;
     bool show_debug_hud = true;
+    bool force_ui_refresh = true;
+    double offline_ui_accum_sec = kOfflineUiRefreshIntervalSec;
     double last_switch_cpu_ms = 0.0;
+    std::size_t unit_focus_cursor = 0U;
+    std::optional<our::viewport::EntityKey> tracked_unit_key{};
     std::uint32_t frame_counter = 0;
     float smooth_dt = 1.0f / 60.0f;
+    our::viewport::ViewportConnectionPhase prev_net_phase = net_coord.phase();
     auto prev_clock = std::chrono::steady_clock::now();
+
+    auto reset_or_frame_scenario_camera = [&]() {
+        tracked_unit_key.reset();
+        if (net_coord.is_active() && net_coord.session_state().initial_camera().has_value()) {
+            globe.apply_initial_camera_hint(*net_coord.session_state().initial_camera());
+            cam = globe.camera_state();
+        } else {
+            cam = our::viewport::PlanetaryCameraState{};
+            globe.set_camera_state(cam);
+        }
+    };
 
     while (running) {
         auto requested_preset = globe.quality_preset();
@@ -562,6 +489,8 @@ int run_windowed_globe(const CliOptions& opts) {
                     show_debug_hud = !show_debug_hud;
                     if (!show_debug_hud) {
                         hud.clear_interaction_state();
+                    } else {
+                        force_ui_refresh = true;
                     }
                 } else if (!(show_debug_hud && hud.wants_capture_keyboard())) {
                     if (sym == SDLK_1) requested_preset = our::viewport::GraphicsQualityPreset::Low;
@@ -569,8 +498,29 @@ int run_windowed_globe(const CliOptions& opts) {
                     else if (sym == SDLK_3) requested_preset = our::viewport::GraphicsQualityPreset::High;
                     else if (sym == SDLK_4) requested_preset = our::viewport::GraphicsQualityPreset::Ultra;
                     else if (sym == SDLK_r) {
-                        cam = our::viewport::PlanetaryCameraState{};
-                        cam_changed = true;
+                        reset_or_frame_scenario_camera();
+                        force_ui_refresh = true;
+                    } else if (sym == SDLK_f && net_coord.is_active()) {
+                        if (our::viewport::acquire_next_live_unit_focus(
+                                net_coord.session_state().presented_units(),
+                                unit_focus_cursor,
+                                tracked_unit_key,
+                                cam)) {
+                            cam_changed = true;
+                            force_ui_refresh = true;
+                        }
+                    } else if (sym == SDLK_SPACE && net_coord.is_active()) {
+                        net_coord.toggle_server_pause();
+                        force_ui_refresh = true;
+                    } else if (sym == SDLK_LEFTBRACKET && net_coord.is_active()) {
+                        net_coord.cycle_server_speed(-1);
+                        force_ui_refresh = true;
+                    } else if (sym == SDLK_RIGHTBRACKET && net_coord.is_active()) {
+                        net_coord.cycle_server_speed(+1);
+                        force_ui_refresh = true;
+                    } else if (sym == SDLK_p && net_coord.is_active()) {
+                        net_coord.toggle_presentation_freeze();
+                        force_ui_refresh = true;
                     }
                 }
             } else if (ev.type == SDL_WINDOWEVENT &&
@@ -589,6 +539,7 @@ int run_windowed_globe(const CliOptions& opts) {
                     dims.logical_height,
                     dims.drawable_width,
                     dims.drawable_height);
+                force_ui_refresh = true;
             } else if (ev.type == SDL_MOUSEBUTTONDOWN && propagate &&
                        !(show_debug_hud && hud.wants_capture_mouse())) {
                 if (ev.button.button == SDL_BUTTON_LEFT) {
@@ -607,14 +558,17 @@ int run_windowed_globe(const CliOptions& opts) {
                 const SDL_Keymod mods = SDL_GetModState();
                 const bool tilt_mode = right_dragging || ((mods & KMOD_SHIFT) != 0);
                 if (tilt_mode) {
+                    // Orbiting heading/tilt keeps any active `tracked_unit_key` locked!
                     cam.heading_rad += static_cast<double>(ev.motion.xrel) * 0.005;
                     cam.tilt_rad = std::clamp(
                         cam.tilt_rad - static_cast<double>(ev.motion.yrel) * 0.004,
                         0.0,
                         1.32);
                 } else {
+                    // Free horizontal panning explicitly detaches live unit follow lock.
+                    tracked_unit_key.reset();
                     const double alt_scale =
-                        std::clamp(cam.range_m / our::viewport::kWgs84SemiMajorMeters, 0.00008, 1.35);
+                        std::clamp(cam.range_m / our::viewport::kWgs84SemiMajorMeters, 1.0e-7, 1.35);
                     const double d_right = -static_cast<double>(ev.motion.xrel) * 0.0022 * alt_scale;
                     const double d_fwd = static_cast<double>(ev.motion.yrel) * 0.0022 * alt_scale;
                     const double ch = std::cos(cam.heading_rad);
@@ -631,7 +585,7 @@ int run_windowed_globe(const CliOptions& opts) {
                        !(show_debug_hud && hud.wants_capture_mouse())) {
                 cam.range_m = std::clamp(
                     cam.range_m * std::pow(0.86, static_cast<double>(ev.wheel.preciseY)),
-                    250.0,
+                    4.0,
                     28000000.0);
                 cam_changed = true;
             }
@@ -641,31 +595,69 @@ int run_windowed_globe(const CliOptions& opts) {
         const float dt = std::chrono::duration<float>(now - prev_clock).count();
         prev_clock = now;
         smooth_dt = smooth_dt * 0.90f + std::clamp(dt, 1.0e-4f, 0.25f) * 0.10f;
+        offline_ui_accum_sec += static_cast<double>(std::clamp(dt, 0.0f, 0.25f));
 
         if (model.pending_quality >= 0 && model.pending_quality <= 3) {
             requested_preset = static_cast<our::viewport::GraphicsQualityPreset>(model.pending_quality);
             model.pending_quality = -1;
+            force_ui_refresh = true;
+        }
+        if (model.consume_pending_net_cmd(net_coord, globe)) {
+            force_ui_refresh = true;
         }
         if (model.pending_camera_preset >= 0) {
             if (model.pending_camera_preset == 0) {
-                cam = our::viewport::PlanetaryCameraState{};
+                tracked_unit_key.reset();
+                if (!net_coord.is_active()) {
+                    cam = our::viewport::PlanetaryCameraState{};
+                } else {
+                    cam.target_altitude_m = 0.0;
+                    cam.range_m = 16500000.0;
+                    cam.heading_rad = 0.0;
+                    cam.tilt_rad = 0.0;
+                }
+                cam_changed = true;
             } else if (model.pending_camera_preset == 1) {
-                cam.target_longitude_rad = 114.0 * kDegToRad;
-                cam.target_latitude_rad = 24.0 * kDegToRad;
+                tracked_unit_key.reset();
+                cam.target_altitude_m = 0.0;
                 cam.range_m = 1500000.0;
                 cam.tilt_rad = 0.42;
+                cam_changed = true;
             } else if (model.pending_camera_preset == 2) {
-                cam.target_longitude_rad = 118.0 * kDegToRad;
-                cam.target_latitude_rad = 25.0 * kDegToRad;
-                cam.range_m = 260000.0;
+                tracked_unit_key.reset();
+                cam.target_altitude_m = 0.0;
+                cam.range_m = 220000.0;
                 cam.tilt_rad = 0.92;
+                cam_changed = true;
+            } else if (model.pending_camera_preset == 3) {
+                reset_or_frame_scenario_camera();
+            } else if (model.pending_camera_preset == 4) {
+                tracked_unit_key.reset();
+                if (net_coord.is_active() && net_coord.session_state().initial_camera().has_value()) {
+                    const auto& hint = *net_coord.session_state().initial_camera();
+                    cam.target_longitude_rad = hint.lon_deg * kDegToRad;
+                    cam.target_latitude_rad = hint.lat_deg * kDegToRad;
+                    cam.target_altitude_m = hint.alt_m;
+                }
+                cam.range_m = 18000.0;
+                cam.tilt_rad = 0.78;
+                cam_changed = true;
+            } else if (model.pending_camera_preset == 5 && net_coord.is_active()) {
+                if (our::viewport::acquire_next_live_unit_focus(
+                        net_coord.session_state().presented_units(),
+                        unit_focus_cursor,
+                        tracked_unit_key,
+                        cam)) {
+                    cam_changed = true;
+                }
             }
             model.pending_camera_preset = -1;
-            cam_changed = true;
+            force_ui_refresh = true;
         }
 
         if (std::abs(static_cast<double>(model.max_sse) - globe.maximum_screen_space_error()) > 0.05) {
             globe.set_maximum_screen_space_error(static_cast<double>(model.max_sse));
+            force_ui_refresh = true;
         }
         if (std::abs(static_cast<double>(model.sun_lon_deg) - sun.subsolar_longitude_deg) > 0.05 ||
             std::abs(static_cast<double>(model.sun_lat_deg) - sun.subsolar_latitude_deg) > 0.05 ||
@@ -674,6 +666,7 @@ int run_windowed_globe(const CliOptions& opts) {
             sun.subsolar_latitude_deg = static_cast<double>(model.sun_lat_deg);
             sun.illuminance_lux = model.sun_lux;
             globe.set_sun_state(sun);
+            force_ui_refresh = true;
         }
 
         if (cam_changed) {
@@ -682,18 +675,54 @@ int run_windowed_globe(const CliOptions& opts) {
         if (requested_preset != globe.quality_preset()) {
             const auto sw = globe.set_quality_preset(requested_preset, false);
             last_switch_cpu_ms = sw.cpu_apply_ms;
+            force_ui_refresh = true;
         }
 
+        if (net_coord.is_active()) {
+            net_coord.tick(globe, static_cast<double>(std::clamp(dt, 0.0f, 0.25f)));
+            if (tracked_unit_key.has_value()) {
+                // Re-anchor camera onto the tracked unit's freshly interpolated `PresentationTime` pose
+                // BEFORE `globe.tick_and_update(dt)` so both terrain tiles and entities share one `eye_ecef_`!
+                if (our::viewport::update_tracked_unit_camera_anchor(
+                        net_coord.session_state().presented_units(),
+                        tracked_unit_key,
+                        cam)) {
+                    globe.set_camera_state(cam);
+                    globe.sync_session_entities(net_coord.session_state());
+                } else {
+                    force_ui_refresh = true;
+                }
+            }
+            if (net_coord.phase() != prev_net_phase) {
+                prev_net_phase = net_coord.phase();
+                force_ui_refresh = true;
+            }
+        }
         (void)globe.tick_and_update(dt);
 
         std::vector<filament::View*> active_views{globe.view()};
         if (show_debug_hud) {
-            model.sync_globe_telemetry(
-                globe,
-                cam,
-                1.0f / std::max(1.0e-4f, smooth_dt),
-                smooth_dt * 1000.0f,
-                last_switch_cpu_ms);
+            our::viewport::ViewportUiSummary polled_sum{};
+            const bool net_due =
+                net_coord.is_active() && net_coord.session_state().poll_throttled_ui_summary(polled_sum);
+            const bool offline_due =
+                !net_coord.is_active() && (offline_ui_accum_sec >= kOfflineUiRefreshIntervalSec);
+
+            if (force_ui_refresh || net_due || offline_due) {
+                const auto* sum_ptr =
+                    net_coord.is_active() ? &net_coord.session_state().latest_ui_summary() : nullptr;
+                model.sync_globe_telemetry(
+                    globe,
+                    cam,
+                    &net_coord,
+                    sum_ptr,
+                    1.0f / std::max(1.0e-4f, smooth_dt),
+                    smooth_dt * 1000.0f,
+                    last_switch_cpu_ms,
+                    tracked_unit_key);
+                offline_ui_accum_sec = 0.0;
+                force_ui_refresh = false;
+            }
             hud.update_and_render();
             active_views.push_back(hud.view());
         }
@@ -714,6 +743,8 @@ int run_windowed_globe(const CliOptions& opts) {
             running = false;
         }
     }
+
+    net_coord.shutdown(&globe);
     return 0;
 }
 
@@ -745,7 +776,7 @@ int run_windowed_showcase(const CliOptions& opts) {
 
     auto cam = our::viewport::OrbitCameraState::default_for_mode(mode);
     our::viewport::SunLightState sun{};
-    DiagnosticsModelController model{};
+    our::viewport::ViewportHudController model{};
     model.animate_instances = opts.animate_instances;
     model.showcase_sun_elev = sun.elevation_deg;
     model.showcase_sun_azim = sun.azimuth_deg;

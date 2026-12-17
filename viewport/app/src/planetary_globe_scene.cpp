@@ -1,9 +1,9 @@
 #include "planetary_globe_scene.hpp"
 
 #include "filament_context.hpp"
+#include "filament_mesh_packer.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -11,23 +11,15 @@
 #include <stdexcept>
 #include <utility>
 
-#include <backend/BufferDescriptor.h>
-#include <backend/PixelBufferDescriptor.h>
 #include <filament/Box.h>
 #include <filament/Color.h>
-#include <filament/IndexBuffer.h>
 #include <filament/LightManager.h>
 #include <filament/MaterialInstance.h>
 #include <filament/RenderableManager.h>
 #include <filament/TextureSampler.h>
 #include <filament/TransformManager.h>
-#include <filament/VertexBuffer.h>
 #include <filament/Viewport.h>
-#include <geometry/SurfaceOrientation.h>
 #include <math/mat4.h>
-#include <math/vec2.h>
-#include <math/vec3.h>
-#include <math/vec4.h>
 #include <utils/EntityManager.h>
 
 namespace our::viewport {
@@ -35,32 +27,6 @@ namespace {
 
 constexpr double kPi = std::numbers::pi_v<double>;
 constexpr double kDegToRad = kPi / 180.0;
-
-struct GlobeTileVertex {
-    filament::math::float3 position;     // 12 bytes (offset 0)
-    filament::math::short4 tangent_quat; //  8 bytes (offset 12)
-    filament::math::float2 uv0;          //  8 bytes (offset 20)
-    filament::math::ubyte4 color;        //  4 bytes (offset 28)
-};
-static_assert(sizeof(GlobeTileVertex) == 32, "GlobeTileVertex must be tightly packed to 32 bytes");
-
-struct WorkerPreparedPrimitive {
-    std::vector<GlobeTileVertex> vertices;
-    std::vector<std::uint32_t> indices;
-    filament::math::float3 aabb_min{0.0f};
-    filament::math::float3 aabb_max{0.0f};
-    double primitive_to_tile_col_major[16] = {};
-    filament::math::float4 base_color_factor{1.0f};
-    float metallic_factor = 0.0f;
-    float roughness_factor = 0.85f;
-    bool double_sided = false;
-    std::int32_t base_color_image_index = -1;
-};
-
-struct WorkerPreparedTile {
-    std::vector<CpuRgba8Image> images;
-    std::vector<WorkerPreparedPrimitive> primitives;
-};
 
 EcefVec3 normalize_ecef(const EcefVec3& v, const EcefVec3& fallback) noexcept {
     const double len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
@@ -89,78 +55,6 @@ void multiply_col_major_4x4_f64(const double a[16], const double b[16], double o
                 a[3 * 4 + row] * b[col * 4 + 3];
         }
     }
-}
-
-void upload_tile_vertices_owned(
-    filament::Engine& engine,
-    filament::VertexBuffer* vb,
-    std::vector<GlobeTileVertex>&& verts) {
-    const std::size_t byte_size = verts.size() * sizeof(GlobeTileVertex);
-    auto* heap_copy = new std::vector<GlobeTileVertex>(std::move(verts));
-    vb->setBufferAt(
-        engine,
-        0,
-        filament::backend::BufferDescriptor(
-            heap_copy->data(),
-            byte_size,
-            [](void* /*buf*/, std::size_t /*size*/, void* user) {
-                delete static_cast<std::vector<GlobeTileVertex>*>(user);
-            },
-            heap_copy));
-}
-
-void upload_tile_indices_owned(
-    filament::Engine& engine,
-    filament::IndexBuffer* ib,
-    std::vector<std::uint32_t>&& indices) {
-    const std::size_t byte_size = indices.size() * sizeof(std::uint32_t);
-    auto* heap_copy = new std::vector<std::uint32_t>(std::move(indices));
-    ib->setBuffer(
-        engine,
-        filament::backend::BufferDescriptor(
-            heap_copy->data(),
-            byte_size,
-            [](void* /*buf*/, std::size_t /*size*/, void* user) {
-                delete static_cast<std::vector<std::uint32_t>*>(user);
-            },
-            heap_copy));
-}
-
-filament::Texture* create_srgb_rgba8_texture(
-    filament::Engine& engine,
-    std::uint32_t width,
-    std::uint32_t height,
-    std::vector<std::uint8_t>&& pixels) {
-    const std::uint32_t max_dim = std::max({1U, width, height});
-    const auto mip_levels = static_cast<std::uint8_t>(std::bit_width(max_dim));
-    auto* tex = filament::Texture::Builder()
-                    .width(width)
-                    .height(height)
-                    .levels(mip_levels)
-                    .sampler(filament::Texture::Sampler::SAMPLER_2D)
-                    .format(filament::Texture::InternalFormat::SRGB8_A8)
-                    .usage(
-                        filament::Texture::Usage::DEFAULT |
-                        filament::Texture::Usage::GEN_MIPMAPPABLE)
-                    .build(engine);
-    const std::size_t byte_size = pixels.size();
-    auto* heap_pixels = new std::vector<std::uint8_t>(std::move(pixels));
-    tex->setImage(
-        engine,
-        0,
-        filament::backend::PixelBufferDescriptor(
-            heap_pixels->data(),
-            byte_size,
-            filament::backend::PixelDataFormat::RGBA,
-            filament::backend::PixelDataType::UBYTE,
-            [](void* /*buf*/, std::size_t /*size*/, void* user) {
-                delete static_cast<std::vector<std::uint8_t>*>(user);
-            },
-            heap_pixels));
-    if (mip_levels > 1U) {
-        tex->generateMipmaps(engine);
-    }
-    return tex;
 }
 
 } // namespace
@@ -264,14 +158,16 @@ PlanetaryGlobeScene::PlanetaryGlobeScene(
         },
     };
     tileset_bridge_ = CesiumTilesetBridge::create(tileset_config, std::move(callbacks));
+    dynamic_entities_ = std::make_unique<DynamicEntityLayer>(ctx_, *scene_);
 }
 
 PlanetaryGlobeScene::~PlanetaryGlobeScene() {
     auto& engine = ctx_.engine();
     auto& em = utils::EntityManager::get();
 
-    // Destroy `CesiumTilesetBridge` FIRST so all loaded/in-flight tiles fire `free_tile_resources`
-    // while `engine`, `scene_`, `globe_material_`, and `fallback_white_texture_` are still alive.
+    // Destroy `DynamicEntityLayer` and `CesiumTilesetBridge` FIRST so all dynamic units and loaded/in-flight
+    // tiles detach and release GPU buffers while `engine` and `scene_` are still alive.
+    dynamic_entities_.reset();
     tileset_bridge_.reset();
     active_scene_tiles_.clear();
 
@@ -332,11 +228,34 @@ void PlanetaryGlobeScene::set_camera_state(const PlanetaryCameraState& camera_st
     camera_state_ = camera_state;
     camera_state_.target_longitude_rad = std::remainder(camera_state_.target_longitude_rad, 2.0 * kPi);
     camera_state_.target_latitude_rad = std::clamp(camera_state_.target_latitude_rad, -1.553343, 1.553343);
-    camera_state_.range_m = std::clamp(camera_state_.range_m, 250.0, 28000000.0);
+    camera_state_.target_altitude_m = std::clamp(camera_state_.target_altitude_m, -12000.0, 50000000.0);
+    camera_state_.range_m = std::clamp(camera_state_.range_m, 0.5, 28000000.0);
     camera_state_.heading_rad = std::remainder(camera_state_.heading_rad, 2.0 * kPi);
     camera_state_.tilt_rad = std::clamp(camera_state_.tilt_rad, 0.0, 1.32);
     camera_state_.vertical_fov_deg = std::clamp(camera_state_.vertical_fov_deg, 15.0, 90.0);
     (void)compute_camera_frustum_and_apply();
+}
+
+void PlanetaryGlobeScene::apply_initial_camera_hint(const WireInitialCameraHint& hint, double tilt_rad) {
+    PlanetaryCameraState cam = camera_state_;
+    cam.target_longitude_rad = hint.lon_deg * kDegToRad;
+    cam.target_latitude_rad = hint.lat_deg * kDegToRad;
+    cam.target_altitude_m = hint.alt_m;
+    // Frame the full `half_extent_m` sandbox volume cleanly inside the vertical FOV.
+    cam.range_m = std::max(50.0, hint.half_extent_m * 2.25);
+    cam.heading_rad = 0.0;
+    cam.tilt_rad = tilt_rad;
+    set_camera_state(cam);
+}
+
+void PlanetaryGlobeScene::sync_session_entities(ViewportSessionState& session_state) {
+    if (dynamic_entities_) {
+        dynamic_entities_->sync_from_views(
+            session_state.presented_units(),
+            session_state.presented_clusters(),
+            eye_ecef_);
+        session_state.update_asset_streaming_telemetry(dynamic_entities_->streaming_telemetry());
+    }
 }
 
 void PlanetaryGlobeScene::set_sun_state(const PlanetarySunState& sun_state) {
@@ -408,7 +327,8 @@ GlobeViewFrustumEcef PlanetaryGlobeScene::compute_camera_frustum_and_apply() {
     const double lon = camera_state_.target_longitude_rad;
     const double lat = camera_state_.target_latitude_rad;
 
-    const EcefVec3 anchor_ecef = wgs84_geodetic_to_ecef(Wgs84Geodetic{lon, lat, 0.0});
+    const EcefVec3 anchor_ecef =
+        wgs84_geodetic_to_ecef(Wgs84Geodetic{lon, lat, camera_state_.target_altitude_m});
     const EcefVec3 up = wgs84_geodetic_surface_normal(anchor_ecef);
 
     // Orthonormal local East-North-Up (`ENU`) basis at `(lon, lat)`.
@@ -439,10 +359,16 @@ GlobeViewFrustumEcef PlanetaryGlobeScene::compute_camera_frustum_and_apply() {
         anchor_ecef.z + camera_state_.range_m * offset_dir.z,
     };
 
-    // Enforce minimum ellipsoidal height (`>= 80 m`) so high tilt angles at low range never clip sub-surface.
+    // Enforce minimum ellipsoidal height (`>= 80 m` for regional/orbital ranges `>= 250 m`; `>= 0.15 m`
+    // for close-up tactical/unit ranges `< 250 m` over positive surface elevation) to prevent subsurface clip.
     Wgs84Geodetic eye_geo = wgs84_ecef_to_geodetic(eye);
-    if (eye_geo.height_m < 80.0) {
-        eye_geo.height_m = 80.0;
+    if (camera_state_.range_m >= 250.0 && camera_state_.target_altitude_m >= 0.0) {
+        if (eye_geo.height_m < 80.0) {
+            eye_geo.height_m = 80.0;
+            eye = wgs84_geodetic_to_ecef(eye_geo);
+        }
+    } else if (camera_state_.target_altitude_m >= 0.0 && eye_geo.height_m < 0.15) {
+        eye_geo.height_m = 0.15;
         eye = wgs84_geodetic_to_ecef(eye_geo);
     }
     eye_ecef_ = eye;
@@ -466,9 +392,16 @@ GlobeViewFrustumEcef PlanetaryGlobeScene::compute_camera_frustum_and_apply() {
     const double hfov_rad = 2.0 * std::atan(std::tan(vfov_rad * 0.5) * aspect);
 
     const double agl_floor_m = std::max(10.0, eye_height_m_ - 18000.0);
-    const double near_m = std::clamp(agl_floor_m * 0.12, 2.0, 250000.0);
+    const double near_from_alt = std::clamp(agl_floor_m * 0.12, 2.0, 250000.0);
+    const double near_m = (camera_state_.range_m < 50.0)
+        ? std::clamp(camera_state_.range_m * 0.08, 0.05, 2.0)
+        : near_from_alt;
     const double horizon_m = std::sqrt(std::max(0.0, 2.0 * kWgs84SemiMajorMeters * eye_height_m_ + eye_height_m_ * eye_height_m_));
-    const double far_m = std::max(near_m * 500.0, horizon_m + kWgs84SemiMajorMeters * 1.35);
+    const double raw_far_m = std::max(near_m * 500.0, horizon_m + kWgs84SemiMajorMeters * 1.35);
+    // Keep `far_m / near_m <= 2.5e5` (`<< 1 / FLT_EPSILON = 8.38e6`) so Filament's `float32` SIMD
+    // frustum-culling planes never suffer `-(far + near)/(far - near) -> -1.0f` catastrophic cancellation
+    // at `0.5..50 m` tactical/unit close-up ranges (`30 km` far plane at `near_m = 0.12 m` still exceeds horizon).
+    const double far_m = std::min(near_m * 250000.0, raw_far_m);
 
     camera_->setProjection(
         camera_state_.vertical_fov_deg,
@@ -493,79 +426,15 @@ GlobeViewFrustumEcef PlanetaryGlobeScene::compute_camera_frustum_and_apply() {
 }
 
 void* PlanetaryGlobeScene::prepare_tile_on_worker(CpuDecodedTile&& decoded) {
-    auto* prepared = new WorkerPreparedTile();
-    prepared->images = std::move(decoded.images);
-    prepared->primitives.reserve(decoded.primitives.size());
-
-    for (auto& src : decoded.primitives) {
-        const std::size_t vcount = src.positions_xyz.size() / 3U;
-        const std::size_t tri_count = src.indices.size() / 3U;
-        if (vcount == 0 || tri_count == 0) {
-            continue;
-        }
-
-        const auto* pos_ptr = reinterpret_cast<const filament::math::float3*>(src.positions_xyz.data());
-        const auto* norm_ptr = reinterpret_cast<const filament::math::float3*>(src.normals_xyz.data());
-        const auto* uv_ptr = reinterpret_cast<const filament::math::float2*>(src.uvs_xy.data());
-        const auto* tri_ptr = reinterpret_cast<const filament::math::uint3*>(src.indices.data());
-
-        auto* orient = filament::geometry::SurfaceOrientation::Builder()
-                           .vertexCount(vcount)
-                           .positions(pos_ptr)
-                           .normals(norm_ptr)
-                           .uvs(uv_ptr)
-                           .triangleCount(tri_count)
-                           .triangles(tri_ptr)
-                           .build();
-        if (orient == nullptr) {
-            continue;
-        }
-        std::vector<filament::math::short4> quats(vcount);
-        orient->getQuats(quats.data(), vcount);
-        delete orient;
-
-        WorkerPreparedPrimitive dst{};
-        dst.vertices.resize(vcount);
-        for (std::size_t i = 0; i < vcount; ++i) {
-            dst.vertices[i] = GlobeTileVertex{
-                .position = pos_ptr[i],
-                .tangent_quat = quats[i],
-                .uv0 = uv_ptr[i],
-                .color = filament::math::ubyte4{
-                    src.colors_rgba8[i * 4U + 0U],
-                    src.colors_rgba8[i * 4U + 1U],
-                    src.colors_rgba8[i * 4U + 2U],
-                    src.colors_rgba8[i * 4U + 3U],
-                },
-            };
-        }
-        dst.indices = std::move(src.indices);
-        dst.aabb_min = filament::math::float3{src.local_aabb_min[0], src.local_aabb_min[1], src.local_aabb_min[2]};
-        dst.aabb_max = filament::math::float3{src.local_aabb_max[0], src.local_aabb_max[1], src.local_aabb_max[2]};
-        std::memcpy(dst.primitive_to_tile_col_major, src.primitive_to_tile_col_major, sizeof(double) * 16U);
-        dst.base_color_factor = filament::math::float4{
-            src.base_color_factor[0],
-            src.base_color_factor[1],
-            src.base_color_factor[2],
-            src.base_color_factor[3],
-        };
-        dst.metallic_factor = src.metallic_factor;
-        dst.roughness_factor = src.roughness_factor;
-        dst.double_sided = src.double_sided;
-        dst.base_color_image_index = src.base_color_image_index;
-
-        prepared->primitives.push_back(std::move(dst));
-    }
-
+    auto prepared = std::make_unique<WorkerPackedMeshBundle>(pack_decoded_tile_tangents(std::move(decoded)));
     if (prepared->primitives.empty()) {
-        delete prepared;
         return nullptr;
     }
-    return prepared;
+    return prepared.release();
 }
 
 void* PlanetaryGlobeScene::upload_tile_on_main(void* worker_payload) {
-    std::unique_ptr<WorkerPreparedTile> prepared(static_cast<WorkerPreparedTile*>(worker_payload));
+    std::unique_ptr<WorkerPackedMeshBundle> prepared(static_cast<WorkerPackedMeshBundle*>(worker_payload));
     if (!prepared || prepared->primitives.empty()) {
         return nullptr;
     }
@@ -593,46 +462,10 @@ void* PlanetaryGlobeScene::upload_tile_on_main(void* worker_payload) {
 
     gpu_tile->primitives.reserve(prepared->primitives.size());
     for (auto& prim : prepared->primitives) {
-        const std::size_t vcount = prim.vertices.size();
         const std::size_t icount = prim.indices.size();
 
-        auto* vb = filament::VertexBuffer::Builder()
-                       .vertexCount(static_cast<std::uint32_t>(vcount))
-                       .bufferCount(1)
-                       .attribute(
-                           filament::VertexAttribute::POSITION,
-                           0,
-                           filament::VertexBuffer::AttributeType::FLOAT3,
-                           offsetof(GlobeTileVertex, position),
-                           sizeof(GlobeTileVertex))
-                       .attribute(
-                           filament::VertexAttribute::TANGENTS,
-                           0,
-                           filament::VertexBuffer::AttributeType::SHORT4,
-                           offsetof(GlobeTileVertex, tangent_quat),
-                           sizeof(GlobeTileVertex))
-                       .normalized(filament::VertexAttribute::TANGENTS)
-                       .attribute(
-                           filament::VertexAttribute::UV0,
-                           0,
-                           filament::VertexBuffer::AttributeType::FLOAT2,
-                           offsetof(GlobeTileVertex, uv0),
-                           sizeof(GlobeTileVertex))
-                       .attribute(
-                           filament::VertexAttribute::COLOR,
-                           0,
-                           filament::VertexBuffer::AttributeType::UBYTE4,
-                           offsetof(GlobeTileVertex, color),
-                           sizeof(GlobeTileVertex))
-                       .normalized(filament::VertexAttribute::COLOR)
-                       .build(engine);
-        upload_tile_vertices_owned(engine, vb, std::move(prim.vertices));
-
-        auto* ib = filament::IndexBuffer::Builder()
-                       .indexCount(static_cast<std::uint32_t>(icount))
-                       .bufferType(filament::IndexBuffer::IndexType::UINT)
-                       .build(engine);
-        upload_tile_indices_owned(engine, ib, std::move(prim.indices));
+        auto* vb = create_packed_vertex_buffer(engine, std::move(prim.vertices));
+        auto* ib = create_packed_index_buffer(engine, std::move(prim.indices));
 
         auto* mi = globe_material_->createInstance();
         filament::Texture* bound_tex = fallback_white_texture_;
@@ -683,7 +516,7 @@ void* PlanetaryGlobeScene::upload_tile_on_main(void* worker_payload) {
 
 void PlanetaryGlobeScene::free_tile_resources(void* worker_payload, void* main_render_handle) noexcept {
     if (worker_payload != nullptr) {
-        delete static_cast<WorkerPreparedTile*>(worker_payload);
+        delete static_cast<WorkerPackedMeshBundle*>(worker_payload);
     }
     if (main_render_handle == nullptr) {
         return;
@@ -731,6 +564,9 @@ void PlanetaryGlobeScene::free_tile_resources(void* worker_payload, void* main_r
 
 TilesetFrameStats PlanetaryGlobeScene::tick_and_update(float delta_time_sec) {
     const GlobeViewFrustumEcef frustum = compute_camera_frustum_and_apply();
+    if (dynamic_entities_) {
+        dynamic_entities_->rebase_to_camera_eye(eye_ecef_);
+    }
     last_stats_ = tileset_bridge_->update_view_and_load(frustum, delta_time_sec, scratch_visible_tiles_);
 
     std::unordered_set<GpuTileResource*> desired_tiles;

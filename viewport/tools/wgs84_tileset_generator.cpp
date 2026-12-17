@@ -255,8 +255,11 @@ void write_region_tile_glb(const TileRegionSpec& spec, const std::filesystem::pa
     const int cols = segs + 1;
     const int rows = segs + 1;
 
-    // 1. Sample surface ECEF positions and displaced heights across `(cols x rows)` grid.
+    // 1. Sample 1:1 true WGS84 `0 m` ellipsoid surface ECEF positions (`grid_ecef`, strictly aligned with
+    //    `our-sim-kernel` geodetic ground/air altitudes so tactical units at `alt_m >= 0` are never buried)
+    //    plus analytical relief-displaced positions (`relief_ecef`) used exclusively for PBR bump normals.
     std::vector<glm::dvec3> grid_ecef(static_cast<std::size_t>(cols * rows));
+    std::vector<glm::dvec3> relief_ecef(static_cast<std::size_t>(cols * rows));
     std::vector<glm::vec2> grid_uv(static_cast<std::size_t>(cols * rows));
 
     glm::dvec3 center_ecef(0.0);
@@ -268,19 +271,21 @@ void write_region_tile_glb(const TileRegionSpec& spec, const std::filesystem::pa
             const double u = static_cast<double>(c) / static_cast<double>(segs);
             const double lon = spec.west_rad * (1.0 - u) + spec.east_rad * u;
             const double elev_m = sample_planetary_elevation_m(lon, lat);
-            // Slight relief amplification so continental mountain ranges catch directional PBR sun shading.
             const double disp_m = (elev_m > 0.0) ? (elev_m * 5.0) : 0.0;
             const glm::dvec3 pos_ecef =
+                wgs84.cartographicToCartesian(CesiumGeospatial::Cartographic(lon, lat, 0.0));
+            const glm::dvec3 bump_ecef =
                 wgs84.cartographicToCartesian(CesiumGeospatial::Cartographic(lon, lat, disp_m));
             const auto idx = static_cast<std::size_t>(r * cols + c);
             grid_ecef[idx] = pos_ecef;
+            relief_ecef[idx] = bump_ecef;
             grid_uv[idx] = glm::vec2(static_cast<float>(u), static_cast<float>(v));
             center_ecef += pos_ecef;
         }
     }
     center_ecef /= static_cast<double>(grid_ecef.size());
 
-    // 2. Compute smooth finite-difference normals in ECEF so terrain ridges catch realistic sunlight.
+    // 2. Compute smooth finite-difference relief bump normals in ECEF so terrain ridges catch realistic sunlight.
     std::vector<glm::dvec3> grid_norm_ecef(grid_ecef.size());
     for (int r = 0; r < rows; ++r) {
         const int r_prev = std::max(0, r - 1);
@@ -289,11 +294,11 @@ void write_region_tile_glb(const TileRegionSpec& spec, const std::filesystem::pa
             const int c_prev = std::max(0, c - 1);
             const int c_next = std::min(cols - 1, c + 1);
             const glm::dvec3 d_east =
-                grid_ecef[static_cast<std::size_t>(r * cols + c_next)] -
-                grid_ecef[static_cast<std::size_t>(r * cols + c_prev)];
+                relief_ecef[static_cast<std::size_t>(r * cols + c_next)] -
+                relief_ecef[static_cast<std::size_t>(r * cols + c_prev)];
             const glm::dvec3 d_south =
-                grid_ecef[static_cast<std::size_t>(r_next * cols + c)] -
-                grid_ecef[static_cast<std::size_t>(r_prev * cols + c)];
+                relief_ecef[static_cast<std::size_t>(r_next * cols + c)] -
+                relief_ecef[static_cast<std::size_t>(r_prev * cols + c)];
             // `South x East = +Outward`
             glm::dvec3 n = glm::cross(d_south, d_east);
             const double len = glm::length(n);

@@ -19,8 +19,12 @@ default_pause_on_start = false
 lease_timeout_ticks = 40
 
 [terrain_and_assets]
+# Server-side authoritative `.ourdem` terrain elevation cache ONLY.
+# MUST stay physically isolated from client-side `our-viewport --asset-cache-dir` (`DiskAssetLruCache`
+# enforces bidirectional Fail-Fast rejection if `.ourdem` and `blobs/<sha256>.glb` directories overlap).
 dem_cache_dir = "~/.cache/our/dem"
 dem_cache_quota_mb = 4096
+# Out-of-band content-addressed M5 `.glb / KTX2` HTTP 206 Range endpoints (`<base_url>/<64-hex-sha256>.glb`)
 asset_registry_urls = ["https://assets.ourmetas.org/v1"]
 
 [replay]

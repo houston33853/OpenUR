@@ -69,7 +69,7 @@ cargo run -p our-debug-2d -- \
   - `--font <path.ttf/.ttc>`：顯式指定自定義中文字型路徑（未指定時自動探測 macOS / Linux / Windows 系統原生漢字字型）；
   - `--lat <deg> --lon <deg> [--extent-km <km>]`：覆蓋想定預設初始鏡頭錨點與視界半徑。
 
-### 2.4 C++20 3D 表現視口 `our-viewport` 與離線地球生成器 `our-gen-wgs84-tileset`
+### 2.4 C++20 3D 表現視口 `our-viewport` 與離線資產工具鏈（`our-gen-wgs84-tileset` / `our-gen-unit-assets`）
 
 ```bash
 # 1. 拉取並緩存原廠 Cesium Native v0.67.0 + vcpkg 依賴（支持系統代理與企業自簽 CA）
@@ -80,16 +80,45 @@ CURL_CA_BUNDLE=/etc/ssl/cert.pem ./viewport/cmake/bootstrap_cesium_native.sh
 cmake -S viewport --preset release
 cmake --build --preset release -j
 
-# 3. 執行全套無頭離屏 CTest 驗證套件（debug / release 皆可）
+# 3. 執行全套 9 項無頭離屏 CTest 驗證套件（debug / release 雙預設皆可）
 ctest --preset release --output-on-failure
 
-# 4. 啟動預設 WGS84 3D 地球與 RmlUi 診斷視口（預設載入編譯期生成的離線 OGC 3D Tiles 1.1 地球）
-./viewport/build/release/our-viewport
+# 4. 單機一鍵自動拉起無頭 our-server 並啟動 3D 聯網戰場態勢視口（含 M5 PBR .glb 自動升級與 RmlUi HUD）
+cargo build --release -p our-session-net --bin our-server && \
+./viewport/build/release/our-viewport \
+  --local-mode \
+  --scenario scenarios/joint_sandbox_demo.toml
 
-# 5. 流送自定義在線/本地 3D Tiles 1.1 端點或執行萬級 CSM 四檔基準測試
+# 5. 連入遠端專屬房間（強制 SHA-256 指紋釘扎或 CA PEM 驗簽，支援自定義 M5 資產 HTTP Range 服務端點）
+./viewport/build/release/our-viewport \
+  --connect 192.168.1.10:7443 \
+  --token replace-me-blue-commander \
+  --cert-sha256 <64位十六進制證書指紋> \
+  --asset-base-url https://assets.example.org/v1 \
+  --asset-cache-dir ~/.cache/our/m5_unit_assets \
+  --asset-cache-quota-mb 512
+
+# 6. 離線批量生成內容尋址多域 PBR .glb 資產倉（支援 png 或 ktx2 UASTC BasisU 壓縮紋理，用於部署至靜態 HTTP Range / CDN）
+./viewport/build/release/cmake/cesium_bridge/our-gen-unit-assets \
+  --output-dir ./dist/m5_assets_v1 \
+  --texture-format ktx2
+
+# 7. 純離線 WGS84 3D 地球漫遊、自定義 3D Tiles 1.1 流送或萬級 CSM 四檔基準測試
+./viewport/build/release/our-viewport
 ./viewport/build/release/our-viewport --tileset-url https://example.com/tileset.json --quality ultra
-./viewport/build/release/our-viewport --scene instanced --benchmark-presets --headless
+./viewport/build/release/our-viewport --scene instanced --benchmark-presets --headless-frames 1
 ```
+
+- **`our-viewport` CLI 參數與 Fail-Fast 交叉約束表**：
+
+| 參數類別 | 參數名 | 說明與 Fail-Fast 校驗規則 |
+|---|---|---|
+| **單機自動拉起** | `--local-mode` [`--server-bin <path>`] [`--scenario <path.toml>`] | 自動定位最新構建之無頭 `our-server`，綁定隨機 `127.0.0.1:0` 端口並以臨時自簽 TLS 1.3 DER SHA-256 指紋釘扎連入；與 `--connect` / `--cert-sha256` / `--ca-pem` 互斥（誤混立即 Fail-Fast）。 |
+| **遠端專屬房間** | `--connect <host:port>` (`--cert-sha256 <64-hex>` \| `--ca-pem <path>`) [`--server-name <sni>`] | 連入獨立運行的 `our-server`（必須且僅能指定一種 TLS 1.3 信任根，嚴禁明文或跳過驗簽）；想定與模板由遠端伺服器權威下發，誤傳 `--scenario` / `--server-bin` 立即 Fail-Fast。 |
+| **席位認證校驗** | [`--token <auth_token>`] [`--faction <id>`] | `--token` 提交至服務端決定席位陣營與 `PermissionMask`；若顯式指定 `--faction <id>` 且與 `ServerWelcome.faction_id` 不符，立即 Fail-Fast 斷連回滾。 |
+| **M5 單體資產流送** | [`--asset-base-url <http(s)://...\|file://...\|dir>`] [`--asset-cache-dir <dir>`] [`--asset-cache-quota-mb <mb>`] | 指定內容尋址 `<sha256>.glb` 服務端點（需支援 `HTTP 206 Range` 或本地目錄；未指定時預設指向編譯期生成的離線參考資產倉）；磁碟快取目錄嚴禁包含或指向 `.ourdem` 地形快取。 |
+| **3D 地形與渲染** | [`--tileset-url <url\|path>`] [`--ion-asset <id> --ion-token <tok>`] [`--max-sse <px>`] [`--quality low\|medium\|high\|ultra`] [`--backend default\|metal\|vulkan\|opengl`] | 配置全球 `OGC 3D Tiles 1.1` 數據源（預設載入 `1:1` WGS84 離線參考地球）、SSE 細化閾值與四檔 PBR/CSM 畫質預設。 |
+| **無頭測試與基準** | [`--headless-frames <N>`] [`--dump-ppm <file.ppm>`] [`--max-frames <N>`] [`--scene globe\|instanced\|calibration`] [`--benchmark-presets`] | 用於 CI 無頭離屏渲染、像素快照匯出與萬級實例化 CSM 四檔基準評測。 |
 
 - **Windows / macOS / Linux 統一開發工具鏈建議（Antigravity / VS Code）**：
   - 三端統一採用 **LLVM (`clang++` + `clangd` + `lldb`) + `CMake Presets` + `Ninja`**（macOS 直接複用 AppleClang/Xcode + Homebrew `cmake`/`ninja`；Windows 推薦安裝 LLVM + Ninja + Visual Studio Windows SDK 頭文件庫；Linux 直接安裝 `clang`、`lld`、`ninja-build`），配合倉庫根目錄 `.clangd` 與自動導出的 `compile_commands.json`，即可獲得跨平台一致的靜態分析與調試體驗。
@@ -161,5 +190,5 @@ permissions = ["observation", "interaction", "control", "directing", "analysis",
 1. **主開發機環境實證狀態（macOS `Darwin arm64`）**：
    - 已就緒並通過全量實測：`rustc 1.100.1`、`cargo 1.100.1`、`protoc`、`clang++`（C++20）、`cmake 4.3.2`、`python3`。
 2. **當前工程進度定位**：
-   - **第一期全線（`1.1a`–`1.4b`：`our-spatial`、`our-schema`、`our-sim-kernel`、`our-session-net`、`our-replay-sdk`、`our-agent-sdk`、`our-debug-2d` 與 Python QUIC SDK）** 及 **第二期 `2.1a.0–2.1a.3`（`Filament` 跨平台 PBR、萬級實例化 CSM 四檔熱切換、`Cesium Native -> Filament` 符號隔離 WGS84 `3D Tiles 1.1` 行星視口與單一 `RmlUi` 聲明式 HUD 全面替代 `Dear ImGui`）** 均已完成實作並通過自動化測試驗收。
-   - **下一步待推進階段**：**第二期 → 階段 `2.1b`（`our-viewport` 雙通道 QUIC 客戶端接入 `our-server` + `f64` `FloatingOrigin` 動態實體與四頻渲染解耦驗證）**。
+   - **第一期全線（`1.1a`–`1.4b`：`our-spatial`、`our-schema`、`our-sim-kernel`、`our-session-net`、`our-replay-sdk`、`our-agent-sdk`、`our-debug-2d` 與 Python QUIC SDK）**、**第二期 `2.1a.0–2.1a.3`（`Filament` 跨平台 PBR、萬級實例化 CSM 四檔熱切換、`Cesium Native -> Filament` 符號隔離 WGS84 `3D Tiles 1.1` 行星視口與單一 `RmlUi` 聲明式 HUD 全面替代 `Dear ImGui`）** 及 **第二期 `2.1b.0–2.1b.3`（符號隔離 `our_quic_net` 雙通道客戶端、四頻解耦 `ViewportSessionState`、`CPU f64 Floating Origin` 動態實體層、`M5` 異步 `HTTP Range` + `DiskAssetLruCache` + `A0–A5` PBR `.glb` 惰性流送與單一 `RmlUi` 聯網態勢 HUD）** 均已完成實作並通過自動化測試驗收。
+   - **下一步待推進階段**：**第二期 → 階段 `2.2`（多域戰鬥單位體系、`WRA` 條令、3D 戰場「表演」與外置攝像頭接管）**。

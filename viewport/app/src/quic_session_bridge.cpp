@@ -537,10 +537,54 @@ WireStateFrame decode_state_frame_bytes_internal(const std::uint8_t* data, std::
         if (hdr.record_count > 0U) {
             std::memcpy(out.clusters.data(), cursor, static_cast<std::size_t>(hdr.record_count) * 56U);
         }
+        for (const auto& c : out.clusters) {
+            if (c.org_id == 0U) {
+                throw std::runtime_error("ClusterMotionRecord.org_id cannot be 0");
+            }
+            if (!std::isfinite(c.centroid_x_ecef) || !std::isfinite(c.centroid_y_ecef) ||
+                !std::isfinite(c.centroid_z_ecef) || !std::isfinite(c.mean_vel_x) ||
+                !std::isfinite(c.mean_vel_y) || !std::isfinite(c.mean_vel_z) ||
+                !std::isfinite(c.dispersion_radius_m) || c.dispersion_radius_m < 0.0f) {
+                throw std::runtime_error("ClusterMotionRecord contains non-finite or negative spatial value");
+            }
+            if ((c.packed_summary >> 15U) != 0U) {
+                throw std::runtime_error("ClusterMotionRecord.packed_summary contains non-zero reserved bits");
+            }
+            const std::uint32_t echelon_bits = (c.packed_summary >> 8U) & 0x0FU;
+            const std::uint32_t info_bits = (c.packed_summary >> 12U) & 0x07U;
+            if (echelon_bits > 10U || info_bits > 6U) {
+                throw std::runtime_error("ClusterMotionRecord.packed_summary contains out-of-range enum bits");
+            }
+        }
     } else {
         out.units.resize(hdr.record_count);
         if (hdr.record_count > 0U) {
             std::memcpy(out.units.data(), cursor, static_cast<std::size_t>(hdr.record_count) * 56U);
+        }
+        for (const auto& u : out.units) {
+            if (u.track_or_entity_id == 0U) {
+                throw std::runtime_error("UnitMotionRecord.track_or_entity_id cannot be 0");
+            }
+            if (!std::isfinite(u.pos_x_ecef) || !std::isfinite(u.pos_y_ecef) || !std::isfinite(u.pos_z_ecef) ||
+                !std::isfinite(u.vel_x) || !std::isfinite(u.vel_y) || !std::isfinite(u.vel_z)) {
+                throw std::runtime_error("UnitMotionRecord contains non-finite position or velocity");
+            }
+            const std::int64_t qn2 =
+                static_cast<std::int64_t>(u.ori_quat_i16[0]) * u.ori_quat_i16[0] +
+                static_cast<std::int64_t>(u.ori_quat_i16[1]) * u.ori_quat_i16[1] +
+                static_cast<std::int64_t>(u.ori_quat_i16[2]) * u.ori_quat_i16[2] +
+                static_cast<std::int64_t>(u.ori_quat_i16[3]) * u.ori_quat_i16[3];
+            if (qn2 == 0) {
+                throw std::runtime_error("UnitMotionRecord.ori_quat_i16 is degenerate zero quaternion");
+            }
+            if ((u.packed_status >> 24U) != 0U) {
+                throw std::runtime_error("UnitMotionRecord.packed_status contains non-zero reserved bits 24..31");
+            }
+            const std::uint32_t mode_bits = (u.packed_status >> 10U) & 0x07U;
+            const std::uint32_t info_bits = (u.packed_status >> 13U) & 0x07U;
+            if (mode_bits > 4U || info_bits > 6U) {
+                throw std::runtime_error("UnitMotionRecord.packed_status contains out-of-range enum bits");
+            }
         }
     }
     return out;
@@ -1437,6 +1481,10 @@ struct QuicSessionBridge::Impl {
         }
 
         while (!stop_requested.load(std::memory_order_acquire)) {
+            if (owned_local_server.has_value() && !owned_local_server->is_running()) {
+                record_fatal_error("Local our-server child process terminated unexpectedly");
+                break;
+            }
             const ngtcp2_tstamp now = monotonic_now_ns();
             const ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry2(conn);
             if (expiry <= now) {
@@ -1671,7 +1719,7 @@ struct QuicSessionBridge::Impl {
         params.initial_max_data = 16ULL * 1024ULL * 1024ULL;
         params.initial_max_streams_bidi = 4ULL;
         params.initial_max_streams_uni = 4ULL;
-        params.max_idle_timeout = 30ULL * NGTCP2_SECONDS;
+        params.max_idle_timeout = 10ULL * NGTCP2_SECONDS;
         params.max_datagram_frame_size = 1400ULL;
 
         ngtcp2_path path{};
@@ -1696,7 +1744,8 @@ struct QuicSessionBridge::Impl {
         }
 
         ngtcp2_conn_set_tls_native_handle(conn, ossl_ctx);
-        ngtcp2_conn_set_keep_alive_timeout(conn, 5ULL * NGTCP2_SECONDS);
+        // 1 s idle QUIC PING keep-alive ensures silent peer crashes surface via connected-UDP ICMP / PTO within ~1 s.
+        ngtcp2_conn_set_keep_alive_timeout(conn, 1ULL * NGTCP2_SECONDS);
     }
 
     void start_and_wait_welcome() {
@@ -1808,6 +1857,7 @@ AbiStatus QuicSessionBridge::connect_local_autolaunch_abi(
     const std::filesystem::path& server_bin_path,
     const std::optional<std::filesystem::path>& scenario_path,
     std::string client_id,
+    std::string auth_token,
     std::unique_ptr<QuicSessionBridge>& out_bridge,
     std::string& out_error) noexcept {
     std::unique_ptr<EmbeddedServerProcess> proc;
@@ -1827,7 +1877,7 @@ AbiStatus QuicSessionBridge::connect_local_autolaunch_abi(
             .cert_sha256_hex = banner.cert_sha256_hex,
             .ca_pem_path = {},
             .client_id = std::move(client_id),
-            .auth_token = {},
+            .auth_token = std::move(auth_token),
         };
         impl->init_socket_and_quic();
         impl->start_and_wait_welcome();

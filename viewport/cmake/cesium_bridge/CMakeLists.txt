@@ -49,6 +49,8 @@ find_package(cesium-native CONFIG REQUIRED)
 # 1. Production Symbol-Isolated Shared Bridge (`our_cesium_tiles`)
 add_library(our_cesium_tiles SHARED
     "${OUR_VIEWPORT_ROOT}/app/src/cesium_tiles_bridge.cpp"
+    "${OUR_VIEWPORT_ROOT}/app/src/disk_asset_lru_cache.cpp"
+    "${OUR_VIEWPORT_ROOT}/app/src/unit_asset_stream_bridge.cpp"
 )
 set_target_properties(our_cesium_tiles PROPERTIES
     CXX_VISIBILITY_PRESET hidden
@@ -56,12 +58,17 @@ set_target_properties(our_cesium_tiles PROPERTIES
     VISIBILITY_INLINES_HIDDEN ON
     POSITION_INDEPENDENT_CODE ON
 )
-target_include_directories(our_cesium_tiles PUBLIC
-    "${OUR_VIEWPORT_ROOT}/app/src"
+target_include_directories(our_cesium_tiles
+    PUBLIC
+        "${OUR_VIEWPORT_ROOT}/app/src"
+    SYSTEM PRIVATE
+        "${OUR_CESIUM_INSTALL_DIR}/include"
+        "${OUR_CESIUM_VCPKG_INSTALLED}/include"
 )
 target_link_libraries(our_cesium_tiles PRIVATE
     Cesium3DTilesSelection
     CesiumCurl
+    CURL::libcurl
 )
 if(APPLE)
     target_link_options(our_cesium_tiles PRIVATE
@@ -109,3 +116,43 @@ add_executable(our-gen-wgs84-tileset
 )
 target_link_libraries(our-gen-wgs84-tileset PRIVATE our_wgs84_tileset_gen)
 our_enable_strict_warnings(our-gen-wgs84-tileset)
+
+# 3. Standalone Offline PBR `glTF 2.0` (`.glb`) Tactical Unit Asset Generator (`2.1b.2a`)
+#    (Physically outside `our_viewport_core` / `our-viewport` product runtime so zero synthetic
+#    unit meshes exist inside product rendering code; exports strictly `noexcept` `FIL-03` symbols.)
+add_library(our_unit_asset_gen SHARED
+    "${OUR_VIEWPORT_ROOT}/tools/unit_asset_gen/unit_asset_generator.cpp"
+)
+set_target_properties(our_unit_asset_gen PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    C_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    POSITION_INDEPENDENT_CODE ON
+)
+target_include_directories(our_unit_asset_gen
+    PUBLIC
+        "${OUR_VIEWPORT_ROOT}/tools/unit_asset_gen"
+        "${OUR_VIEWPORT_ROOT}/app/src"
+    SYSTEM PRIVATE
+        "${OUR_CESIUM_INSTALL_DIR}/include"
+        "${OUR_CESIUM_VCPKG_INSTALLED}/include"
+)
+target_link_libraries(our_unit_asset_gen PRIVATE
+    CesiumGltfWriter
+)
+if(APPLE)
+    target_link_options(our_unit_asset_gen PRIVATE
+        "-Wl,-dead_strip"
+        "-Wl,-exported_symbol,__ZN3our8viewport*"
+        "-Wl,-exported_symbol,__ZNK3our8viewport*"
+    )
+elseif(UNIX)
+    target_link_options(our_unit_asset_gen PRIVATE "-Wl,--exclude-libs,ALL" "-Wl,--gc-sections")
+endif()
+our_enable_strict_warnings(our_unit_asset_gen)
+
+add_executable(our-gen-unit-assets
+    "${OUR_VIEWPORT_ROOT}/tools/unit_asset_gen/gen_unit_assets_main.cpp"
+)
+target_link_libraries(our-gen-unit-assets PRIVATE our_unit_asset_gen)
+our_enable_strict_warnings(our-gen-unit-assets)

@@ -554,6 +554,7 @@ classDiagram
         +create(config, callbacks) CesiumTilesetBridge$
         +wgs84_geodetic_to_ecef(geodetic) EcefVec3$
         +wgs84_ecef_to_geodetic(ecef) Wgs84Geodetic$
+        +decode_unit_glb_bytes(data, size) CpuDecodedUnitGlb$
         +update_view_and_load(view, dt, out) TilesetFrameStats
     }
 
@@ -583,20 +584,81 @@ classDiagram
         +view() View*
     }
 
-    class DiagnosticsModelController {
+    class ViewportHudController {
         +f32 max_sse
         +f32 sun_lon_deg
         +f32 sun_lat_deg
         +f32 sun_lux
         +bind_to_bridge(hud, backend_name)
-        +sync_globe_telemetry(globe, cam, fps, ms)
+        +consume_pending_net_cmd(net_coord, globe) bool
+        +sync_globe_telemetry(globe, cam, net_coord, ui_sum, fps, ms, sw_ms, tracked)
+    }
+
+    class ViewportNetworkCoordinator {
+        <<Mediator>>
+        +ViewportConnectionPhase phase
+        +start_and_bind(config, globe, argv0)
+        +tick(globe, dt_real_sec)
+        +shutdown(globe)
+        +set_server_time_scale(pause, speed)
+        +toggle_presentation_freeze()
+        +retry_degraded_assets(globe)
+    }
+
+    class ViewportSessionState {
+        +f64 real_time_elapsed_sec
+        +u64 simulation_tick
+        +f64 presentation_tick
+        +u64 replay_tick
+        +bool presentation_frozen
+        +reset_from_welcome(welcome)
+        +drain_and_advance(bridge, dt_real_sec)
+        +update_asset_streaming_telemetry(summary)
+        +poll_throttled_ui_summary(out) bool
+    }
+
+    class DynamicEntityLayer {
+        +u32 active_space_zone_id
+        +attach_unit_asset_streamer(bridge)
+        +set_lod_policy(policy, eye_ecef)
+        +sync_from_views(units, clusters, eye_ecef)
+        +rebase_to_camera_eye(eye_ecef)
+        +streaming_telemetry() DynamicAssetTelemetrySummary
+    }
+
+    class DiskAssetLruCache {
+        <<our_cesium_tiles SHARED Allowlist>>
+        +create(config) DiskAssetLruCache$
+        +u64 quota_bytes
+        +begin_write(expected_hash) StagingTransaction
+        +put(expected_hash, bytes) CachePutResult
+        +get(expected_hash) CacheGetResult
+        +stats() DiskAssetCacheStats
+    }
+
+    class UnitAssetStreamBridge {
+        <<our_cesium_tiles SHARED Allowlist>>
+        +create(config) UnitAssetStreamBridge$
+        +request_asset(hash, abort_token) u64
+        +drain_completed(out_results) usize
+        +stats() UnitAssetStreamStats
     }
 
     FilamentContext <.. PlanetaryGlobeScene : renders_into_Engine
     FilamentContext <.. RmlUiFilamentBridge : submits_ortho_View
     PlanetaryGlobeScene *-- CesiumTilesetBridge : isolated_tileset_stream
+    PlanetaryGlobeScene *-- DynamicEntityLayer : f64_FloatingOrigin_A0_A5
     PlanetaryGlobeScene ..> QualityPresetSpec : applies_CSM_and_AA
-    RmlUiFilamentBridge ..> DiagnosticsModelController : binds_DataModelHandle
+    ViewportNetworkCoordinator *-- QuicSessionBridge : owns_C_NET_dual_channel
+    ViewportNetworkCoordinator *-- ViewportSessionState : drives_four_clocks
+    ViewportNetworkCoordinator *-- UnitAssetStreamBridge : binds_M5_streamer
+    ViewportNetworkCoordinator ..> PlanetaryGlobeScene : syncs_AOI_and_entities
+    ViewportSessionState ..> QuicSessionBridge : drains_Stream_and_StateFrame
+    DynamicEntityLayer ..> ViewportSessionState : consumes_PresentedViews
+    DynamicEntityLayer ..> UnitAssetStreamBridge : M5_Range_SingleFlight_decode
+    UnitAssetStreamBridge *-- DiskAssetLruCache : atomic_SHA256_LRU_blobs
+    RmlUiFilamentBridge ..> ViewportHudController : binds_DataModelHandle
+    ViewportHudController ..> ViewportNetworkCoordinator : 12Hz_telemetry_and_cmds
     QuicSessionBridge *-- EmbeddedServerProcess : optional_local_mode_owner
 ```
 

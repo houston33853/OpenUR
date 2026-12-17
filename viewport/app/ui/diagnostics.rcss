@@ -15,9 +15,9 @@ body {
     position: absolute;
     top: 14dp;
     left: 14dp;
-    width: 420dp;
+    width: 448dp;
     padding: 12dp 14dp;
-    background-color: #0b121ee0;
+    background-color: #0b121ee6;
     border: 1dp #2b4260;
     border-radius: 6dp;
     pointer-events: auto;
@@ -48,6 +48,40 @@ body {
     padding: 2dp 7dp;
 }
 
+.net-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6dp;
+}
+
+.net-pill {
+    font-size: 11dp;
+    font-weight: bold;
+    padding: 2dp 7dp;
+    border-radius: 4dp;
+    color: #cbd5e1;
+    background-color: #1e293b;
+    border: 1dp #475569;
+}
+
+.net-pill.live {
+    color: #4ade80;
+    background-color: #0d2b1f;
+    border-color: #1e7a48;
+}
+
+.net-pill.offline {
+    color: #fca5a5;
+    background-color: #3b1318;
+    border-color: #b91c1c;
+}
+
+.net-meta {
+    font-size: 11dp;
+    color: #93c5fd;
+}
+
 .telemetry-grid {
     display: flex;
     flex-direction: column;
@@ -72,13 +106,45 @@ body {
 }
 
 .error-banner {
-    margin-top: 4dp;
+    margin: 4dp 0 8dp 0;
     padding: 5dp 8dp;
-    background-color: #3b1318d9;
-    border: 1dp #8f2d38;
+    background-color: #3b1318e6;
+    border: 1dp #b91c1c;
     border-radius: 4dp;
-    color: #ffb4bc;
+    color: #fecaca;
     font-size: 11dp;
+}
+
+.warn-banner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8dp;
+    margin: 4dp 0 8dp 0;
+    padding: 5dp 8dp;
+    background-color: #3b260ce6;
+    border: 1dp #b45309;
+    border-radius: 4dp;
+    color: #fde68a;
+    font-size: 11dp;
+}
+
+.warn-text {
+    flex: 1;
+}
+
+.mini-btn {
+    padding: 2dp 8dp;
+    font-size: 11dp;
+    color: #fffbeb;
+    background-color: #78350f;
+    border: 1dp #d97706;
+    border-radius: 3dp;
+    cursor: pointer;
+}
+
+.mini-btn:hover {
+    background-color: #92400e;
 }
 
 .section-divider {
@@ -96,15 +162,15 @@ body {
 
 .pill-row {
     display: flex;
-    gap: 6dp;
-    margin-bottom: 8dp;
+    gap: 5dp;
+    margin-bottom: 6dp;
 }
 
 .pill-btn {
     flex: 1;
     text-align: center;
-    padding: 5dp 6dp;
-    font-size: 12dp;
+    padding: 5dp 5dp;
+    font-size: 11dp;
     color: #b7c8dd;
     background-color: #131e30;
     border: 1dp #2b4260;
@@ -213,7 +279,7 @@ input.checkbox:checked {
 .cam-row {
     display: flex;
     gap: 6dp;
-    margin-top: 2dp;
+    margin-top: 4dp;
 }
 
 .action-btn {

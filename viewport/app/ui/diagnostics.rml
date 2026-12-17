@@ -1,18 +1,63 @@
 <rml>
 <head>
-    <title>OUR Engine Diagnostics</title>
+    <title>OUR 3D Tactical Viewport HUD</title>
     <link type="text/rcss" href="diagnostics.rcss"/>
 </head>
 <body data-model="diagnostics">
     <div id="hud-panel">
         <div class="hud-header">
-            <span class="hud-title">OUR 引擎診斷 [F12]</span>
+            <span class="hud-title">{{hud_title}}</span>
             <span class="backend-badge">{{backend_name}} | {{frame_summary}}</span>
+        </div>
+
+        <div data-if="is_network_mode">
+            <div class="net-bar">
+                <span class="net-pill" data-class-live="is_net_connected" data-class-offline="has_disconnect_alert">{{net_status_badge}}</span>
+                <span class="net-meta">{{net_session_meta}}</span>
+            </div>
+
+            <div class="error-banner" data-if="has_disconnect_alert">
+                QUIC 連線中斷: {{disconnect_alert_text}}
+            </div>
+
+            <div class="telemetry-grid">
+                <div class="stat-row">
+                    <span class="stat-label">四頻時鐘</span>
+                    <span class="stat-value">{{clock_summary}}</span>
+                </div>
+                <div class="stat-row">
+                    <span class="stat-label">戰場態勢</span>
+                    <span class="stat-value">{{entity_summary}}</span>
+                </div>
+                <div class="stat-row">
+                    <span class="stat-label">M5 資產 LOD</span>
+                    <span class="stat-value">{{m5_lod_summary}}</span>
+                </div>
+                <div class="stat-row">
+                    <span class="stat-label">M5 快取與網流</span>
+                    <span class="stat-value">{{m5_cache_summary}}</span>
+                </div>
+            </div>
+
+            <div class="warn-banner" data-if="has_ac030_alert">
+                <span class="warn-text">[AC-030] {{ac030_alert_text}}</span>
+                <button class="mini-btn" data-event-click="net_cmd(5)">重試</button>
+            </div>
+
+            <div class="pill-row">
+                <button class="pill-btn" data-class-active="server_paused" data-event-click="net_cmd(0)">{{pause_btn_text}}</button>
+                <button class="pill-btn" data-class-active="speed_tag == 1" data-event-click="net_cmd(1)">1x</button>
+                <button class="pill-btn" data-class-active="speed_tag == 4" data-event-click="net_cmd(2)">4x</button>
+                <button class="pill-btn" data-class-active="speed_tag == 16" data-event-click="net_cmd(3)">16x</button>
+                <button class="pill-btn" data-class-active="presentation_frozen" data-event-click="net_cmd(4)">{{freeze_btn_text}}</button>
+            </div>
+
+            <div class="section-divider"/>
         </div>
 
         <div class="telemetry-grid">
             <div class="stat-row" data-if="is_globe_mode">
-                <span class="stat-label">WGS84 定位</span>
+                <span class="stat-label">WGS84 鏡頭</span>
                 <span class="stat-value">{{wgs84_summary}}</span>
             </div>
             <div class="stat-row" data-if="is_globe_mode">
@@ -20,7 +65,7 @@
                 <span class="stat-value">{{tiles_summary}}</span>
             </div>
             <div class="stat-row" data-if="is_globe_mode">
-                <span class="stat-label">流送與快取</span>
+                <span class="stat-label">地形流送</span>
                 <span class="stat-value">{{stream_summary}}</span>
             </div>
             <div class="stat-row" data-if="!is_globe_mode">
@@ -114,9 +159,14 @@
                 <button class="action-btn" data-event-click="fly_preset(1)">戰區 1,500 km</button>
                 <button class="action-btn" data-event-click="fly_preset(2)">地平線 220 km</button>
             </div>
+            <div class="cam-row" data-if="is_network_mode">
+                <button class="action-btn" data-event-click="fly_preset(3)">想定全覽 [R]</button>
+                <button class="action-btn" data-event-click="fly_preset(4)">戰術 18 km (PBR)</button>
+                <button class="action-btn" data-event-click="fly_preset(5)">單位特寫 [F]</button>
+            </div>
         </div>
 
-        <div class="hint-foot">左鍵漫遊 | 右鍵/Shift+左鍵俯仰 | 滾輪縮放 | R 復位 | F12 面板</div>
+        <div class="hint-foot">{{footer_hint}}</div>
     </div>
 </body>
 </rml>

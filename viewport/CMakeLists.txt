@@ -274,11 +274,27 @@ add_custom_command(
 )
 add_custom_target(our_default_offline_earth_tileset DEPENDS "${OUR_OFFLINE_EARTH_TILESET_JSON}")
 
+set(OUR_OFFLINE_UNIT_ASSETS_DIR "${CMAKE_CURRENT_BINARY_DIR}/offline_unit_assets")
+set(OUR_OFFLINE_UNIT_ASSETS_MANIFEST "${OUR_OFFLINE_UNIT_ASSETS_DIR}/manifest.sha256")
+add_custom_command(
+    OUTPUT "${OUR_OFFLINE_UNIT_ASSETS_MANIFEST}"
+    COMMAND our-gen-unit-assets --output-dir "${OUR_OFFLINE_UNIT_ASSETS_DIR}"
+    DEPENDS our-gen-unit-assets
+    COMMENT "Generating default offline content-addressed PBR .glb unit asset pack -> ${OUR_OFFLINE_UNIT_ASSETS_MANIFEST}"
+    VERBATIM
+)
+add_custom_target(our_default_offline_unit_assets DEPENDS "${OUR_OFFLINE_UNIT_ASSETS_MANIFEST}")
+
 add_library(our_viewport_core STATIC
     app/src/filament_context.cpp
+    app/src/filament_mesh_packer.cpp
     app/src/quality_preset.cpp
     app/src/pbr_showcase_scene.cpp
     app/src/planetary_globe_scene.cpp
+    app/src/dynamic_entity_layer.cpp
+    app/src/viewport_session_state.cpp
+    app/src/viewport_network_coordinator.cpp
+    app/src/viewport_hud_controller.cpp
     app/src/rmlui_filament_bridge.cpp
     app/src/native_window_sdl.cpp
 )
@@ -287,9 +303,12 @@ target_include_directories(our_viewport_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}
 target_compile_definitions(our_viewport_core PUBLIC
     RMLUI_STATIC_LIB
     RMLUI_SDL_VERSION_MAJOR=2
+    OUR_WORKSPACE_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/.."
     OUR_DEFAULT_MATERIAL_DIR="${OUR_COMPILED_MATERIAL_DIR}"
     OUR_DEFAULT_UI_DIR="${CMAKE_CURRENT_SOURCE_DIR}/app/ui"
     OUR_DEFAULT_TILESET_JSON="${OUR_OFFLINE_EARTH_TILESET_JSON}"
+    OUR_DEFAULT_UNIT_ASSETS_DIR="${OUR_OFFLINE_UNIT_ASSETS_DIR}"
+    OUR_DEFAULT_ASSET_CACHE_DIR="${CMAKE_CURRENT_BINARY_DIR}/m5_unit_asset_cache"
 )
 target_link_libraries(our_viewport_core PUBLIC
     our_filament_sdk
@@ -303,7 +322,7 @@ target_link_libraries(our_viewport_core PUBLIC
 our_enable_strict_warnings(our_viewport_core)
 
 add_executable(our-viewport app/src/main.cpp)
-add_dependencies(our-viewport our_default_offline_earth_tileset)
+add_dependencies(our-viewport our_default_offline_earth_tileset our_default_offline_unit_assets)
 target_link_libraries(our-viewport PRIVATE our_viewport_core)
 our_enable_strict_warnings(our-viewport)
 
@@ -340,7 +359,6 @@ add_test(
 add_executable(our_viewport_quic_bridge_test app/tests/quic_dual_channel_bridge_test.cpp)
 target_link_libraries(our_viewport_quic_bridge_test PRIVATE our_viewport_core)
 target_compile_definitions(our_viewport_quic_bridge_test PRIVATE
-    OUR_WORKSPACE_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/.."
     OUR_QUIC_NET_LIB_PATH="$<TARGET_FILE:our_quic_net>"
 )
 our_enable_strict_warnings(our_viewport_quic_bridge_test)
@@ -348,4 +366,73 @@ our_enable_strict_warnings(our_viewport_quic_bridge_test)
 add_test(
     NAME quic_dual_channel_bridge_test
     COMMAND our_viewport_quic_bridge_test
+)
+
+add_executable(our_viewport_floating_origin_test app/tests/floating_origin_viewport_test.cpp)
+target_link_libraries(our_viewport_floating_origin_test PRIVATE
+    our_viewport_core
+    our_wgs84_tileset_gen
+)
+our_enable_strict_warnings(our_viewport_floating_origin_test)
+
+add_test(
+    NAME floating_origin_viewport_test
+    COMMAND our_viewport_floating_origin_test
+)
+
+add_executable(our_viewport_unit_asset_cache_test app/tests/unit_asset_cache_lru_test.cpp)
+target_link_libraries(our_viewport_unit_asset_cache_test PRIVATE
+    our_viewport_core
+    our_unit_asset_gen
+)
+target_compile_definitions(our_viewport_unit_asset_cache_test PRIVATE
+    OUR_CESIUM_TILES_LIB_PATH="$<TARGET_FILE:our_cesium_tiles>"
+    OUR_UNIT_ASSET_GEN_LIB_PATH="$<TARGET_FILE:our_unit_asset_gen>"
+)
+our_enable_strict_warnings(our_viewport_unit_asset_cache_test)
+
+add_test(
+    NAME unit_asset_cache_lru_test
+    COMMAND our_viewport_unit_asset_cache_test
+)
+
+add_executable(our_viewport_m5_range_stream_test app/tests/m5_http_range_stream_test.cpp)
+target_link_libraries(our_viewport_m5_range_stream_test PRIVATE
+    our_viewport_core
+    our_unit_asset_gen
+)
+target_compile_definitions(our_viewport_m5_range_stream_test PRIVATE
+    OUR_CESIUM_TILES_LIB_PATH="$<TARGET_FILE:our_cesium_tiles>"
+)
+our_enable_strict_warnings(our_viewport_m5_range_stream_test)
+
+add_test(
+    NAME m5_http_range_stream_test
+    COMMAND our_viewport_m5_range_stream_test
+)
+
+add_executable(our_viewport_m5_lod_chaos_test app/tests/m5_asset_lod_chaos_test.cpp)
+target_link_libraries(our_viewport_m5_lod_chaos_test PRIVATE
+    our_viewport_core
+    our_unit_asset_gen
+    our_wgs84_tileset_gen
+)
+our_enable_strict_warnings(our_viewport_m5_lod_chaos_test)
+
+add_test(
+    NAME m5_asset_lod_chaos_test
+    COMMAND our_viewport_m5_lod_chaos_test
+)
+
+add_executable(our_viewport_live_e2e_test app/tests/viewport_live_session_e2e_test.cpp)
+add_dependencies(our_viewport_live_e2e_test our_default_offline_unit_assets)
+target_link_libraries(our_viewport_live_e2e_test PRIVATE
+    our_viewport_core
+    our_wgs84_tileset_gen
+)
+our_enable_strict_warnings(our_viewport_live_e2e_test)
+
+add_test(
+    NAME viewport_live_session_e2e_test
+    COMMAND our_viewport_live_e2e_test
 )

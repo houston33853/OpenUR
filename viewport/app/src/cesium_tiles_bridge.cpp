@@ -27,6 +27,7 @@
 #include <CesiumGltf/Texture.h>
 #include <CesiumGltfContent/GltfUtilities.h>
 #include <CesiumGltfConverters/registerAllConverterTypes.h>
+#include <CesiumGltfReader/GltfReader.h>
 #include <CesiumImage/ImageAsset.h>
 #include <CesiumUtility/CreditSystem.h>
 
@@ -53,6 +54,24 @@
 
 namespace our::viewport {
 namespace {
+
+void ensure_gltf_converters_registered() {
+    static std::once_flag s_register_converters_once;
+    std::call_once(s_register_converters_once, []() {
+        CesiumGltfConverters::registerAllConverterTypes();
+    });
+}
+
+/// Proper orthogonal rotation $R_{\text{gltf}\to\text{FLU}}$ (`COMBAT_UNITS_AND_3D_ASSETS.md §4.1`, $\det = +1$):
+/// `x_F = z_gltf`, `y_L = x_gltf`, `z_U = y_gltf`.
+glm::dmat4 make_gltf_to_flu_matrix() noexcept {
+    // Column-major `glm::dmat4`: col0 = image(x_gltf)=(0,1,0,0), col1 = image(y_gltf)=(0,0,1,0), col2 = image(z_gltf)=(1,0,0,0).
+    return glm::dmat4(
+        glm::dvec4(0.0, 1.0, 0.0, 0.0),
+        glm::dvec4(0.0, 0.0, 1.0, 0.0),
+        glm::dvec4(1.0, 0.0, 0.0, 0.0),
+        glm::dvec4(0.0, 0.0, 0.0, 1.0));
+}
 
 /// Fixed-size worker thread pool implementing `CesiumAsync::ITaskProcessor` without per-task thread creation.
 class WorkerThreadPool final : public CesiumAsync::ITaskProcessor {
@@ -408,13 +427,28 @@ std::int32_t decode_or_reuse_gltf_image(
     return new_idx;
 }
 
-CpuDecodedTile decode_gltf_model_on_worker(CesiumGltf::Model& model) {
+CpuDecodedTile decode_gltf_model_with_root_transform(
+    CesiumGltf::Model& model,
+    const glm::dmat4& model_to_target,
+    glm::dvec3* out_gltf_min,
+    glm::dvec3* out_gltf_max,
+    glm::dvec3* out_target_min,
+    glm::dvec3* out_target_max) {
     // Ensure every triangle primitive has smooth vertex normals before packing tangent frames.
     model.generateMissingNormalsSmooth();
 
-    glm::dmat4 model_to_tile(1.0);
-    model_to_tile = CesiumGltfContent::GltfUtilities::applyRtcCenter(model, model_to_tile);
-    model_to_tile = CesiumGltfContent::GltfUtilities::applyGltfUpAxisTransform(model, model_to_tile);
+    if (out_gltf_min != nullptr) {
+        *out_gltf_min = glm::dvec3(std::numeric_limits<double>::max());
+    }
+    if (out_gltf_max != nullptr) {
+        *out_gltf_max = glm::dvec3(std::numeric_limits<double>::lowest());
+    }
+    if (out_target_min != nullptr) {
+        *out_target_min = glm::dvec3(std::numeric_limits<double>::max());
+    }
+    if (out_target_max != nullptr) {
+        *out_target_max = glm::dvec3(std::numeric_limits<double>::lowest());
+    }
 
     CpuDecodedTile decoded{};
     std::unordered_map<std::int32_t, std::int32_t> image_remap;
@@ -422,7 +456,7 @@ CpuDecodedTile decode_gltf_model_on_worker(CesiumGltf::Model& model) {
     model.forEachPrimitiveInScene(
         -1,
         [&](const CesiumGltf::Model& gltf,
-            const CesiumGltf::Node& /*node*/,
+            const CesiumGltf::Node& node,
             const CesiumGltf::Mesh& /*mesh*/,
             const CesiumGltf::MeshPrimitive& primitive,
             const glm::dmat4& node_transform) {
@@ -438,6 +472,7 @@ CpuDecodedTile decode_gltf_model_on_worker(CesiumGltf::Model& model) {
             const std::size_t vcount = raw_positions.size();
 
             CpuDecodedPrimitive out_prim{};
+            out_prim.node_name = node.name;
             if (!extract_indices_as_triangles(gltf, primitive, vcount, out_prim.indices)) {
                 return;
             }
@@ -446,9 +481,20 @@ CpuDecodedTile decode_gltf_model_on_worker(CesiumGltf::Model& model) {
             // GPU float32 vertices and camera-relative model matrices retain sub-millimeter precision.
             glm::dvec3 dmin(std::numeric_limits<double>::max());
             glm::dvec3 dmax(std::numeric_limits<double>::lowest());
+            const glm::dmat4 prim_to_target = model_to_target * node_transform;
             for (const glm::dvec3& p : raw_positions) {
                 dmin = glm::min(dmin, p);
                 dmax = glm::max(dmax, p);
+                if (out_gltf_min != nullptr && out_gltf_max != nullptr) {
+                    const glm::dvec3 p_gltf = glm::dvec3(node_transform * glm::dvec4(p, 1.0));
+                    *out_gltf_min = glm::min(*out_gltf_min, p_gltf);
+                    *out_gltf_max = glm::max(*out_gltf_max, p_gltf);
+                }
+                if (out_target_min != nullptr && out_target_max != nullptr) {
+                    const glm::dvec3 p_target = glm::dvec3(prim_to_target * glm::dvec4(p, 1.0));
+                    *out_target_min = glm::min(*out_target_min, p_target);
+                    *out_target_max = glm::max(*out_target_max, p_target);
+                }
             }
             const glm::dvec3 local_centroid = 0.5 * (dmin + dmax);
 
@@ -518,11 +564,11 @@ CpuDecodedTile decode_gltf_model_on_worker(CesiumGltf::Model& model) {
                 out_prim.colors_rgba8.assign(vcount * 4U, 255U);
             }
 
-            const glm::dmat4 rebased_to_tile =
-                model_to_tile * node_transform * glm::translate(glm::dmat4(1.0), local_centroid);
+            const glm::dmat4 rebased_to_target =
+                model_to_target * node_transform * glm::translate(glm::dmat4(1.0), local_centroid);
             std::memcpy(
                 out_prim.primitive_to_tile_col_major,
-                glm::value_ptr(rebased_to_tile),
+                glm::value_ptr(rebased_to_target),
                 sizeof(double) * 16U);
 
             const CesiumGltf::Material* mat = CesiumGltf::Model::getSafe(&gltf.materials, primitive.material);
@@ -570,6 +616,19 @@ CpuDecodedTile decode_gltf_model_on_worker(CesiumGltf::Model& model) {
         });
 
     return decoded;
+}
+
+CpuDecodedTile decode_gltf_model_on_worker(CesiumGltf::Model& model) {
+    glm::dmat4 model_to_tile(1.0);
+    model_to_tile = CesiumGltfContent::GltfUtilities::applyRtcCenter(model, model_to_tile);
+    model_to_tile = CesiumGltfContent::GltfUtilities::applyGltfUpAxisTransform(model, model_to_tile);
+    return decode_gltf_model_with_root_transform(
+        model,
+        model_to_tile,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr);
 }
 
 class CallbackPrepareRendererResources final
@@ -727,10 +786,7 @@ struct CesiumTilesetBridge::Impl {
     explicit Impl(const TilesetSourceConfig& config, TileRendererCallbacks&& callbacks)
         : task_processor(std::make_shared<WorkerThreadPool>(config.worker_thread_count))
         , async_system(task_processor) {
-        static std::once_flag s_register_converters_once;
-        std::call_once(s_register_converters_once, []() {
-            CesiumGltfConverters::registerAllConverterTypes();
-        });
+        ensure_gltf_converters_registered();
 
         if (config.ion_asset_id <= 0 && config.url.empty()) {
             throw std::invalid_argument(
@@ -898,6 +954,91 @@ void CesiumTilesetBridge::set_maximum_screen_space_error(double max_sse) noexcep
 
 double CesiumTilesetBridge::maximum_screen_space_error() const noexcept {
     return impl_->tileset->getOptions().maximumScreenSpaceError;
+}
+
+AbiStatus decode_unit_glb_bytes_abi(
+    const std::uint8_t* data,
+    std::size_t size,
+    CpuDecodedUnitGlb& out_unit,
+    std::string& out_error) noexcept {
+    return run_abi_boundary(out_error, [&]() {
+        if (data == nullptr || size < 20U) {
+            throw std::invalid_argument("decode_unit_glb_bytes requires a non-empty binary GLB buffer (>= 20 bytes)");
+        }
+        // Validate standard glTF 2.0 binary magic (`glTF` = 0x46546C67 LE, version 2) Fail-Fast.
+        std::uint32_t magic = 0U;
+        std::uint32_t version = 0U;
+        std::memcpy(&magic, data, sizeof(std::uint32_t));
+        std::memcpy(&version, data + 4U, sizeof(std::uint32_t));
+        if (magic != 0x46546C67U || version != 2U) {
+            throw std::runtime_error("decode_unit_glb_bytes rejected invalid GLB header magic or non-2.0 version");
+        }
+
+        ensure_gltf_converters_registered();
+
+        CesiumGltfReader::GltfReader reader;
+        CesiumGltfReader::GltfReaderOptions opts{};
+        opts.decodeDataUrls = true;
+        opts.decodeEmbeddedImages = true;
+        opts.resolveExternalImages = false;
+        opts.decodeDraco = true;
+        opts.decodeMeshOptData = true;
+        opts.dequantizeMeshData = true;
+        opts.applyTextureTransform = true;
+
+        const std::span<const std::byte> byte_span(reinterpret_cast<const std::byte*>(data), size);
+        CesiumGltfReader::GltfReaderResult read_res = reader.readGltf(byte_span, opts);
+        if (!read_res.errors.empty() || !read_res.model.has_value()) {
+            std::string joined = "CesiumGltfReader failed to parse unit GLB:";
+            for (const std::string& e : read_res.errors) {
+                joined += " ";
+                joined += e;
+            }
+            throw std::runtime_error(joined);
+        }
+
+        CesiumGltf::Model& model = *read_res.model;
+        glm::dvec3 gltf_min{};
+        glm::dvec3 gltf_max{};
+        glm::dvec3 flu_min{};
+        glm::dvec3 flu_max{};
+
+        CpuDecodedUnitGlb decoded{};
+        decoded.mesh_payload = decode_gltf_model_with_root_transform(
+            model,
+            make_gltf_to_flu_matrix(),
+            &gltf_min,
+            &gltf_max,
+            &flu_min,
+            &flu_max);
+        if (decoded.mesh_payload.primitives.empty()) {
+            throw std::runtime_error("Unit GLB contains zero renderable triangle primitives");
+        }
+
+        for (int axis = 0; axis < 3; ++axis) {
+            decoded.gltf_aabb_min[axis] = static_cast<float>(gltf_min[axis]);
+            decoded.gltf_aabb_max[axis] = static_cast<float>(gltf_max[axis]);
+            decoded.flu_aabb_min[axis] = static_cast<float>(flu_min[axis]);
+            decoded.flu_aabb_max[axis] = static_cast<float>(flu_max[axis]);
+            decoded.flu_half_extents_m[axis] =
+                static_cast<float>(0.5 * (flu_max[axis] - flu_min[axis]));
+        }
+
+        std::uint64_t tri_sum = 0U;
+        for (const CpuDecodedPrimitive& prim : decoded.mesh_payload.primitives) {
+            tri_sum += prim.indices.size() / 3U;
+        }
+        decoded.total_triangle_count = static_cast<std::uint32_t>(tri_sum);
+
+        decoded.node_names.reserve(model.nodes.size());
+        for (const CesiumGltf::Node& node : model.nodes) {
+            if (!node.name.empty()) {
+                decoded.node_names.push_back(node.name);
+            }
+        }
+        decoded.reader_warnings = std::move(read_res.warnings);
+        out_unit = std::move(decoded);
+    });
 }
 
 } // namespace our::viewport
